@@ -21,6 +21,7 @@ export default function contribute(server: PluginServerContext) {
       return {
         agents: result.entries.map(({ agent }) => ({
           id: agent.id,
+          workspaceId: agent.workspaceId ?? null,
           title: agent.title,
           labels: agent.labels,
           archivedAt: agent.archivedAt ?? null,
@@ -51,6 +52,13 @@ export default function contribute(server: PluginServerContext) {
             : {}),
         },
       }));
+    },
+    async readWorkspaceTitle(workspaceId) {
+      if (!hookContext) throw new Error("Paseo hook context is not available");
+      const workspace = await hookContext.paseo.workspaces.ref(workspaceId).refresh();
+      const title = workspace?.title?.trim();
+      if (title) return title;
+      return workspace?.name?.trim() || null;
     },
   };
 

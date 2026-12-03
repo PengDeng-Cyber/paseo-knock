@@ -84,6 +84,10 @@ class FakeReader implements OrchestrationReader {
   readonly listCursors: Array<string | undefined> = [];
   readonly timelines = new Map<string, readonly TimelineEntry[] | null>();
   readonly timelineReadsByAgent: string[] = [];
+  readonly workspaceTitles = new Map<string, string | null>();
+  readonly workspaceTitleReads: string[] = [];
+  workspaceTitleError: Error | null = null;
+  workspaceTitleDeferred: Deferred<string | null> | null = null;
   timelineReads = 0;
 
   async listActiveAgents(cursor?: string): Promise<ActiveAgentsPage> {
@@ -114,6 +118,17 @@ class FakeReader implements OrchestrationReader {
     if (this.timelines.has(agentId)) return this.timelines.get(agentId) ?? null;
     return this.timeline;
   }
+
+  async readWorkspaceTitle(workspaceId: string): Promise<string | null> {
+    this.workspaceTitleReads.push(workspaceId);
+    if (this.workspaceTitleError) throw this.workspaceTitleError;
+    if (this.workspaceTitleDeferred) {
+      const deferred = this.workspaceTitleDeferred;
+      this.workspaceTitleDeferred = null;
+      return deferred.promise;
+    }
+    return this.workspaceTitles.get(workspaceId) ?? null;
+  }
 }
 
 class FakeNotifications {
@@ -140,6 +155,7 @@ type HarnessOptions = Pick<
   | "stuckSweepIntervalMs"
   | "stuckWithRunningToolMs"
   | "stuckAfterAssistantMs"
+  | "maxTitleLength"
   | "maxBodyLength"
   | "logger"
 >;
@@ -188,6 +204,7 @@ function assertNoTrackedState(notifier: ReturnType<typeof createSmartNotifier>):
 function listedAgent(id: string, overrides: Partial<AgentSnapshot> = {}): AgentSnapshot {
   return {
     id,
+    workspaceId: `workspace-${id}`,
     title: id,
     status: "idle",
     background: false,
@@ -267,6 +284,122 @@ test("normal top-level completion sends a notification after the turn debounce",
       open: { type: "agent", agentId: "parent" },
     },
   ]);
+});
+
+
+test("top-level finish prefers workspace titles and falls back cleanly", async (t) => {
+  await t.test("workspace title", async () => {
+    const { scheduler, reader, notifications, notifier } = createHarness();
+    reader.agents = [listedAgent("parent", { workspaceId: "workspace-parent", title: "Prompt title" })];
+    reader.timeline = [timelineEntry("turn-1", "assistant_message", "Finished.")];
+    reader.workspaceTitles.set("workspace-parent", "  Workspace name  ");
+
+    notifier.onTurnAfter({
+      agent: hookAgent("parent"),
+      turnId: "turn-1",
+      outcome: { kind: "completed" },
+    });
+    await scheduler.advance(TURN_DEBOUNCE_MS);
+
+    assert.equal(notifications.sent[0]?.title, "Workspace name");
+    assert.deepEqual(reader.workspaceTitleReads, ["workspace-parent"]);
+  });
+
+  await t.test("null workspace title falls back to the agent title", async () => {
+    const { scheduler, reader, notifications, notifier } = createHarness();
+    reader.agents = [listedAgent("parent", { workspaceId: "workspace-parent", title: "Prompt title" })];
+    reader.timeline = [timelineEntry("turn-1", "assistant_message", "Finished.")];
+    reader.workspaceTitles.set("workspace-parent", null);
+
+    notifier.onTurnAfter({
+      agent: hookAgent("parent"),
+      turnId: "turn-1",
+      outcome: { kind: "completed" },
+    });
+    await scheduler.advance(TURN_DEBOUNCE_MS);
+
+    assert.equal(notifications.sent[0]?.title, "Prompt title");
+  });
+
+  await t.test("workspace lookup failure falls back to the agent title", async () => {
+    const logs: string[] = [];
+    const { scheduler, reader, notifications, notifier } = createHarness({
+      logger: (line) => logs.push(line),
+    });
+    reader.agents = [listedAgent("parent", { workspaceId: "workspace-parent", title: "Prompt title" })];
+    reader.timeline = [timelineEntry("turn-1", "assistant_message", "Finished.")];
+    const error = Object.assign(new Error("private workspace failure"), {
+      name: "WorkspaceLookupError",
+      code: "E_WORKSPACE",
+    });
+    reader.workspaceTitleError = error;
+
+    notifier.onTurnAfter({
+      agent: hookAgent("parent"),
+      turnId: "turn-1",
+      outcome: { kind: "completed" },
+    });
+    await scheduler.advance(TURN_DEBOUNCE_MS);
+
+    assert.equal(notifications.sent[0]?.title, "Prompt title");
+    assert.ok(
+      logs.includes(
+        "event=reader.error op=readWorkspaceTitle errorName=WorkspaceLookupError errorCode=E_WORKSPACE",
+      ),
+    );
+  });
+
+  await t.test("generic fallback when both titles are empty", async () => {
+    const { scheduler, reader, notifications, notifier } = createHarness();
+    reader.agents = [listedAgent("parent", { workspaceId: "workspace-parent", title: "   " })];
+    reader.timeline = [timelineEntry("turn-1", "assistant_message", "Finished.")];
+    reader.workspaceTitles.set("workspace-parent", "   ");
+
+    notifier.onTurnAfter({
+      agent: hookAgent("parent"),
+      turnId: "turn-1",
+      outcome: { kind: "completed" },
+    });
+    await scheduler.advance(TURN_DEBOUNCE_MS);
+
+    assert.equal(notifications.sent[0]?.title, "Agent finished");
+  });
+});
+
+test("workspace titles are read only for delivery candidates", async (t) => {
+  await t.test("active descendants suppress before title resolution", async () => {
+    const { scheduler, reader, notifications, notifier } = createHarness();
+    reader.agents = [
+      listedAgent("parent", { title: "Parent" }),
+      childAgent("child", "parent", { status: "running" }),
+    ];
+
+    notifier.onTurnAfter({
+      agent: hookAgent("parent"),
+      turnId: "turn-1",
+      outcome: { kind: "completed" },
+    });
+    await scheduler.advance(TURN_DEBOUNCE_MS);
+
+    assert.equal(notifications.sent.length, 0);
+    assert.deepEqual(reader.workspaceTitleReads, []);
+  });
+
+  await t.test("tool-only analysis suppresses before title resolution", async () => {
+    const { scheduler, reader, notifications, notifier } = createHarness();
+    reader.agents = [listedAgent("parent")];
+    reader.timeline = [timelineEntry("turn-1", "tool_call")];
+
+    notifier.onTurnAfter({
+      agent: hookAgent("parent"),
+      turnId: "turn-1",
+      outcome: { kind: "completed" },
+    });
+    await scheduler.advance(TURN_DEBOUNCE_MS);
+
+    assert.equal(notifications.sent.length, 0);
+    assert.deepEqual(reader.workspaceTitleReads, []);
+  });
 });
 
 test("active direct children suppress the parent notification", async (t) => {
@@ -393,6 +526,37 @@ test("fallback notifies when the parent never wakes after a child finishes", asy
       open: { type: "agent", agentId: "parent" },
     },
   ]);
+});
+
+
+test("subagents-done fallback prefers the workspace title", async () => {
+  const { scheduler, reader, notifications, notifier } = createHarness();
+  reader.agents = [
+    listedAgent("parent", { workspaceId: "workspace-parent", title: "Prompt title" }),
+    childAgent("child", "parent", { status: "running" }),
+  ];
+  reader.workspaceTitles.set("workspace-parent", "Workspace name");
+
+  notifier.onTurnAfter({
+    agent: hookAgent("parent"),
+    turnId: "turn-1",
+    outcome: { kind: "completed" },
+  });
+  await scheduler.advance(TURN_DEBOUNCE_MS);
+
+  reader.agents = [
+    listedAgent("parent", { workspaceId: "workspace-parent", title: "Prompt title" }),
+    childAgent("child", "parent", { status: "idle" }),
+  ];
+  notifier.onTurnAfter({
+    agent: hookAgent("child", { parentAgentId: "parent" }),
+    turnId: "child-turn",
+    outcome: { kind: "completed" },
+  });
+  await scheduler.advance(FALLBACK_DEBOUNCE_MS);
+
+  assert.equal(notifications.sent[0]?.title, "Workspace name");
+  assert.equal(notifications.sent[0]?.body, "All subagents finished");
 });
 
 test("multiple children keep the parent suppressed until the final child finishes", async () => {
@@ -584,6 +748,127 @@ test("an in-flight fallback is invalidated by turn.before", async () => {
   await flushAsyncWork();
 
   assert.equal(notifications.sent.length, 0);
+});
+
+
+test("in-flight workspace title reads are rechecked after lifecycle invalidation", async (t) => {
+  const cases = [
+    [
+      "turn.before",
+      (notifier: ReturnType<typeof createSmartNotifier>) =>
+        notifier.onTurnBefore({ turnId: null, agent: hookAgent("parent") }),
+    ],
+    [
+      "close.after",
+      (notifier: ReturnType<typeof createSmartNotifier>) =>
+        notifier.onCloseAfter({ agent: hookAgent("parent") }),
+    ],
+    [
+      "archive.after",
+      (notifier: ReturnType<typeof createSmartNotifier>) =>
+        notifier.onArchiveAfter({ agent: hookAgent("parent") }),
+    ],
+  ] as const;
+
+  for (const [name, cancel] of cases) {
+    await t.test(name, async () => {
+      const { scheduler, reader, notifications, notifier } = createHarness();
+      reader.agents = [listedAgent("parent", { workspaceId: "workspace-parent", title: "Parent" })];
+      reader.timeline = [timelineEntry("turn-1", "assistant_message", "Should not send")];
+      const titleGate = createDeferred<string | null>();
+      reader.workspaceTitleDeferred = titleGate;
+
+      notifier.onTurnAfter({
+        agent: hookAgent("parent"),
+        turnId: "turn-1",
+        outcome: { kind: "completed" },
+      });
+      await scheduler.advance(TURN_DEBOUNCE_MS);
+      assert.deepEqual(reader.workspaceTitleReads, ["workspace-parent"]);
+      assert.equal(notifications.sent.length, 0);
+
+      cancel(notifier);
+      titleGate.resolve("Stale workspace");
+      await flushAsyncWork();
+
+      assert.equal(notifications.sent.length, 0);
+      notifier.cleanup();
+    });
+  }
+});
+
+test("an in-flight fallback workspace title read is invalidated by turn.before", async () => {
+  const { scheduler, reader, notifications, notifier } = createHarness();
+  reader.agents = [
+    listedAgent("parent", { workspaceId: "workspace-parent", title: "Parent" }),
+    childAgent("child", "parent", { status: "running" }),
+  ];
+
+  notifier.onTurnAfter({
+    agent: hookAgent("parent"),
+    turnId: "turn-1",
+    outcome: { kind: "completed" },
+  });
+  await scheduler.advance(TURN_DEBOUNCE_MS);
+
+  reader.agents = [
+    listedAgent("parent", { workspaceId: "workspace-parent", title: "Parent" }),
+    childAgent("child", "parent", { status: "idle" }),
+  ];
+  notifier.onTurnAfter({
+    agent: hookAgent("child", { parentAgentId: "parent" }),
+    turnId: "child-turn",
+    outcome: { kind: "completed" },
+  });
+
+  const titleGate = createDeferred<string | null>();
+  reader.workspaceTitleDeferred = titleGate;
+  await scheduler.advance(FALLBACK_DEBOUNCE_MS);
+  assert.deepEqual(reader.workspaceTitleReads, ["workspace-parent"]);
+
+  notifier.onTurnBefore({ turnId: null, agent: hookAgent("parent") });
+  titleGate.resolve("Stale workspace");
+  await flushAsyncWork();
+
+  assert.equal(notifications.sent.length, 0);
+  notifier.cleanup();
+});
+
+test("an in-flight stuck workspace title read is invalidated by turn.before", async () => {
+  const { scheduler, reader, notifications, notifier } = createHarness();
+  const turnId = "turn-stuck";
+  reader.agents = [
+    listedAgent("worker", {
+      workspaceId: "workspace-worker",
+      title: "Worker",
+      status: "running",
+      updatedAt: isoAt(scheduler.now - 70_000),
+      activeTurn: { turnId, startedAt: isoAt(scheduler.now - 120_000) },
+    }),
+  ];
+  reader.timelines.set("worker", [
+    timelineEntry(turnId, "tool_call", undefined, {
+      timestamp: isoAt(scheduler.now - 90_000),
+      status: "running",
+      callId: "call-1",
+    }),
+    timelineEntry(turnId, "assistant_message", "Waiting.", {
+      timestamp: isoAt(scheduler.now - 70_000),
+    }),
+  ]);
+
+  notifier.onTurnBefore({ turnId: null, agent: hookAgent("worker") });
+  const titleGate = createDeferred<string | null>();
+  reader.workspaceTitleDeferred = titleGate;
+  await scheduler.advance(STUCK_SWEEP_INTERVAL_MS * 2);
+  assert.deepEqual(reader.workspaceTitleReads, ["workspace-worker"]);
+
+  notifier.onTurnBefore({ turnId: null, agent: hookAgent("worker") });
+  titleGate.resolve("Stale workspace");
+  await flushAsyncWork();
+
+  assert.equal(notifications.sent.length, 0);
+  notifier.cleanup();
 });
 
 test("fallback retries a transient list failure and sends after recovery", async () => {
@@ -1112,6 +1397,130 @@ test("notification body is whitespace-normalized and bounded", async () => {
   assert.equal(notifications.sent[0]?.title, "Agent finished");
   assert.equal(Array.from(notifications.sent[0]!.body).length, MAX_BODY_LENGTH);
   assert.ok(notifications.sent[0]!.body.endsWith("…"));
+});
+
+
+test("stuck notifications use workspace titles and combine child context", async (t) => {
+  await t.test("top-level stuck uses the workspace title", async () => {
+    const { scheduler, reader, notifications, notifier } = createHarness();
+    const turnId = "turn-workspace";
+    reader.agents = [
+      listedAgent("worker", {
+        workspaceId: "workspace-worker",
+        title: "Worker prompt",
+        status: "running",
+        updatedAt: isoAt(scheduler.now - 70_000),
+        activeTurn: { turnId, startedAt: isoAt(scheduler.now - 120_000) },
+      }),
+    ];
+    reader.workspaceTitles.set("workspace-worker", "Workspace name");
+    reader.timelines.set("worker", [
+      timelineEntry(turnId, "tool_call", undefined, {
+        timestamp: isoAt(scheduler.now - 90_000),
+        status: "running",
+        callId: "call-1",
+      }),
+      timelineEntry(turnId, "assistant_message", "Waiting.", {
+        timestamp: isoAt(scheduler.now - 70_000),
+      }),
+    ]);
+
+    notifier.onTurnBefore({ turnId: null, agent: hookAgent("worker") });
+    await scheduler.advance(STUCK_SWEEP_INTERVAL_MS * 2);
+
+    assert.equal(notifications.sent[0]?.title, "Workspace name");
+  });
+
+  await t.test("child stuck combines workspace and agent titles", async () => {
+    const { scheduler, reader, notifications, notifier } = createHarness();
+    const turnId = "turn-child";
+    reader.agents = [
+      childAgent("child", "parent", {
+        workspaceId: "workspace-child",
+        title: "Child prompt",
+        status: "running",
+        updatedAt: isoAt(scheduler.now - 70_000),
+        activeTurn: { turnId, startedAt: isoAt(scheduler.now - 120_000) },
+      }),
+    ];
+    reader.workspaceTitles.set("workspace-child", "Workspace name");
+    reader.timelines.set("child", [
+      timelineEntry(turnId, "tool_call", undefined, {
+        timestamp: isoAt(scheduler.now - 90_000),
+        status: "running",
+        callId: "call-1",
+      }),
+      timelineEntry(turnId, "assistant_message", "Waiting.", {
+        timestamp: isoAt(scheduler.now - 70_000),
+      }),
+    ]);
+
+    notifier.onTurnBefore({ turnId: null, agent: hookAgent("child", { parentAgentId: "parent" }) });
+    await scheduler.advance(STUCK_SWEEP_INTERVAL_MS * 2);
+
+    assert.equal(notifications.sent[0]?.title, "Workspace name · Child prompt");
+  });
+
+  await t.test("child stuck deduplicates equal titles case-insensitively", async () => {
+    const { scheduler, reader, notifications, notifier } = createHarness();
+    const turnId = "turn-child";
+    reader.agents = [
+      childAgent("child", "parent", {
+        workspaceId: "workspace-child",
+        title: "  WORKSPACE   NAME ",
+        status: "running",
+        updatedAt: isoAt(scheduler.now - 70_000),
+        activeTurn: { turnId, startedAt: isoAt(scheduler.now - 120_000) },
+      }),
+    ];
+    reader.workspaceTitles.set("workspace-child", "Workspace name");
+    reader.timelines.set("child", [
+      timelineEntry(turnId, "tool_call", undefined, {
+        timestamp: isoAt(scheduler.now - 90_000),
+        status: "running",
+        callId: "call-1",
+      }),
+      timelineEntry(turnId, "assistant_message", "Waiting.", {
+        timestamp: isoAt(scheduler.now - 70_000),
+      }),
+    ]);
+
+    notifier.onTurnBefore({ turnId: null, agent: hookAgent("child", { parentAgentId: "parent" }) });
+    await scheduler.advance(STUCK_SWEEP_INTERVAL_MS * 2);
+
+    assert.equal(notifications.sent[0]?.title, "Workspace name");
+  });
+
+  await t.test("combined child titles respect maxTitleLength", async () => {
+    const { scheduler, reader, notifications, notifier } = createHarness({ maxTitleLength: 20 });
+    const turnId = "turn-child";
+    reader.agents = [
+      childAgent("child", "parent", {
+        workspaceId: "workspace-child",
+        title: "Agent title that is too long",
+        status: "running",
+        updatedAt: isoAt(scheduler.now - 70_000),
+        activeTurn: { turnId, startedAt: isoAt(scheduler.now - 120_000) },
+      }),
+    ];
+    reader.workspaceTitles.set("workspace-child", "Workspace");
+    reader.timelines.set("child", [
+      timelineEntry(turnId, "tool_call", undefined, {
+        timestamp: isoAt(scheduler.now - 90_000),
+        status: "running",
+        callId: "call-1",
+      }),
+      timelineEntry(turnId, "assistant_message", "Waiting.", {
+        timestamp: isoAt(scheduler.now - 70_000),
+      }),
+    ]);
+
+    notifier.onTurnBefore({ turnId: null, agent: hookAgent("child", { parentAgentId: "parent" }) });
+    await scheduler.advance(STUCK_SWEEP_INTERVAL_MS * 2);
+
+    assert.equal(notifications.sent[0]?.title, "Workspace · Agent ti");
+    assert.equal(Array.from(notifications.sent[0]!.title).length, 20);
+  });
 });
 
 test("stuck-running with an unresolved running tool sends one still-running notification and suppresses the late finish", async () => {

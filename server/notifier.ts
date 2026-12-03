@@ -20,6 +20,7 @@ export type ToolCallStatus = "running" | "completed" | "failed" | "canceled";
 
 export interface AgentSnapshot {
   readonly id: string;
+  readonly workspaceId: string | null;
   readonly title: string | null;
   readonly labels?: Readonly<Record<string, string>>;
   readonly archivedAt?: string | null;
@@ -55,6 +56,7 @@ export interface ActiveAgentsPage {
 export interface OrchestrationReader {
   listActiveAgents(cursor?: string): Promise<ActiveAgentsPage>;
   readTimelineTail(agentId: string): Promise<readonly TimelineEntry[] | null>;
+  readWorkspaceTitle?(workspaceId: string): Promise<string | null>;
 }
 
 export interface NotificationInput {
@@ -119,7 +121,8 @@ export interface SmartNotifier {
 }
 
 interface SuppressedParent {
-  readonly title: string;
+  readonly title: string | null;
+  readonly workspaceId: string | null;
   readonly turnId: string | null;
 }
 
@@ -476,7 +479,8 @@ export function createSmartNotifier(options: SmartNotifierOptions): SmartNotifie
         `event=finish.suppressed agentId=${rootId} turnId=${turnId ?? "none"} reason=active-descendants ${activeDescendantLogFields(inspection.activeIds)}`,
       );
       suppressedParents.set(rootId, {
-        title: fallbackTitle(inspection.root.title),
+        title: normalizeOptionalTitle(inspection.root.title),
+        workspaceId: inspection.root.workspaceId,
         turnId,
       });
       retryCounts.delete(rootId);
@@ -512,8 +516,10 @@ export function createSmartNotifier(options: SmartNotifierOptions): SmartNotifie
     }
 
     if (!isStillCurrent()) return;
+    const workspaceTitle = await readWorkspaceTitle(root.workspaceId);
+    if (!isStillCurrent()) return;
     await deliverNotification(rootId, turnId, token, {
-      title: notificationTitle(root.title),
+      title: notificationTitle(workspaceTitle, root.title),
       body: notificationBody(body),
       key: notificationKey(turnId ? `finish:${rootId}:${turnId}` : `finish:${rootId}`),
       open: { type: "agent", agentId: rootId },
@@ -547,8 +553,10 @@ export function createSmartNotifier(options: SmartNotifierOptions): SmartNotifie
 
     const stored = suppressedParents.get(rootId);
     if (!isStillCurrent() || !stored) return;
+    const workspaceTitle = await readWorkspaceTitle(inspection.root.workspaceId ?? stored.workspaceId);
+    if (!isStillCurrent() || !suppressedParents.has(rootId)) return;
     await deliverNotification(rootId, stored.turnId, token, {
-      title: notificationTitle(inspection.root.title ?? stored.title ?? "Agent finished"),
+      title: notificationTitle(workspaceTitle, normalizeOptionalTitle(inspection.root.title) ?? stored.title),
       body: "All subagents finished",
       key: notificationKey(`subagents-done:${rootId}`),
       open: { type: "agent", agentId: rootId },
@@ -723,13 +731,23 @@ export function createSmartNotifier(options: SmartNotifierOptions): SmartNotifie
 
     if (invalidatedDuringSweep.has(agent.id)) return;
     logger(`event=stuck.detected agentId=${agent.id} turnId=${turnId} reason=${reason} thresholdMs=${thresholdMs}`);
+    const workspaceTitle = await readWorkspaceTitle(agent.workspaceId);
+    if (
+      disposed ||
+      !isStillCurrent() ||
+      invalidatedDuringSweep.has(agent.id) ||
+      !runningAgents.has(agent.id) ||
+      notifiedStuckTurns.get(agent.id) === turnId
+    ) {
+      return;
+    }
     resetRootState(agent.id);
     const token = beginCycle(agent.id);
     await deliverStuckNotification(
       agent.id,
       turnId,
       {
-        title: notificationTitle(agent.title),
+        title: notificationTitle(workspaceTitle, agent.title, Boolean(agent.labels?.[parentAgentIdLabel])),
         body: stuckNotificationBody(text),
         key: notificationKey(`stuck:${agent.id}:${turnId}`),
         open: { type: "agent", agentId: agent.id },
@@ -738,8 +756,20 @@ export function createSmartNotifier(options: SmartNotifierOptions): SmartNotifie
     );
   }
 
-  function notificationTitle(value: string | null): string {
-    const title = normalizeWhitespace(value ?? "") || "Agent finished";
+  function notificationTitle(
+    workspaceTitle: string | null,
+    agentTitle: string | null,
+    includeAgentTitle = false,
+  ): string {
+    const normalizedWorkspaceTitle = normalizeOptionalTitle(workspaceTitle);
+    const normalizedAgentTitle = normalizeOptionalTitle(agentTitle);
+    const title =
+      includeAgentTitle &&
+      normalizedWorkspaceTitle &&
+      normalizedAgentTitle &&
+      normalizedWorkspaceTitle.toLowerCase() !== normalizedAgentTitle.toLowerCase()
+        ? `${normalizedWorkspaceTitle} · ${normalizedAgentTitle}`
+        : normalizedWorkspaceTitle ?? normalizedAgentTitle ?? "Agent finished";
     return truncate(title, maxTitleLength, false);
   }
 
@@ -752,8 +782,8 @@ export function createSmartNotifier(options: SmartNotifierOptions): SmartNotifie
     return truncate(`[Still running] ${normalizeWhitespace(value)}`, maxBodyLength, true);
   }
 
-  function fallbackTitle(value: string | null): string {
-    return normalizeWhitespace(value ?? "") || "Agent finished";
+  function normalizeOptionalTitle(value: string | null): string | null {
+    return normalizeWhitespace(value ?? "") || null;
   }
 
   function notificationKey(value: string): string {
@@ -782,11 +812,25 @@ export function createSmartNotifier(options: SmartNotifierOptions): SmartNotifie
     return `count=${activeIds.length} children=${children || "none"}`;
   }
 
-  function logReaderError(op: "listActiveAgents" | "readTimelineTail", agentId?: string, error?: unknown): void {
+  function logReaderError(
+    op: "listActiveAgents" | "readTimelineTail" | "readWorkspaceTitle",
+    agentId?: string,
+    error?: unknown,
+  ): void {
     const fields = ["event=reader.error", `op=${op}`];
     if (agentId) fields.push(`agentId=${agentId}`);
     if (error !== undefined) fields.push(...sanitizedErrorFields(error));
     logger(fields.join(" "));
+  }
+
+  async function readWorkspaceTitle(workspaceId: string | null): Promise<string | null> {
+    if (!workspaceId || !options.reader.readWorkspaceTitle) return null;
+    try {
+      return normalizeOptionalTitle(await options.reader.readWorkspaceTitle(workspaceId));
+    } catch (error) {
+      logReaderError("readWorkspaceTitle", undefined, error);
+      return null;
+    }
   }
 
   function sanitizedErrorFields(error: unknown): string[] {
