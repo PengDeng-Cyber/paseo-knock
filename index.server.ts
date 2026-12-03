@@ -1,0 +1,88 @@
+import type { PluginHookContext, PluginServerContext } from "@getpaseo/plugin/server";
+import {
+  AGENT_LIST_PAGE_SIZE,
+  createSmartNotifier,
+  type OrchestrationReader,
+} from "./server/notifier";
+
+export default function contribute(server: PluginServerContext) {
+  let hookContext: PluginHookContext | null = null;
+  const reader: OrchestrationReader = {
+    async listActiveAgents(cursor) {
+      if (!hookContext) throw new Error("Paseo hook context is not available");
+      const result = await hookContext.paseo.agents.list({
+        scope: "active",
+        includeBackground: true,
+        page: {
+          limit: AGENT_LIST_PAGE_SIZE,
+          ...(cursor ? { cursor } : {}),
+        },
+      });
+      return {
+        agents: result.entries.map(({ agent }) => ({
+          id: agent.id,
+          title: agent.title,
+          labels: agent.labels,
+          archivedAt: agent.archivedAt ?? null,
+          background: agent.background ?? false,
+          status: agent.status,
+          updatedAt: agent.updatedAt ?? null,
+          activeTurn: agent.activeTurn ?? null,
+        })),
+        nextCursor: result.pageInfo.nextCursor,
+      };
+    },
+    async readTimelineTail(agentId) {
+      if (!hookContext) throw new Error("Paseo hook context is not available");
+      const result = await hookContext.paseo.agents.ref(agentId).timeline.refetch({
+        direction: "tail",
+        limit: 1,
+        wholeTurns: true,
+      });
+      if (result.error) return null;
+      return result.entries.map((entry) => ({
+        turnId: entry.turnId ?? null,
+        timestamp: entry.timestamp ?? null,
+        item: {
+          type: entry.item.type,
+          ...("text" in entry.item && typeof entry.item.text === "string" ? { text: entry.item.text } : {}),
+          ...(entry.item.type === "tool_call"
+            ? { status: entry.item.status, callId: entry.item.callId }
+            : {}),
+        },
+      }));
+    },
+  };
+
+  const notifier = createSmartNotifier({
+    reader,
+    notifications: {
+      send: (input) => server.notifications.send(input),
+    },
+    logger: (message) => console.log(`[knock] ${message}`),
+  });
+
+  const unregister = [
+    server.addHook("agent.turn.before", async ({ agent, turnId }, context) => {
+      hookContext = context;
+      notifier.onTurnBefore({ agent, turnId });
+    }),
+    server.addHook("agent.turn.after", async ({ agent, turnId, outcome }, context) => {
+      hookContext = context;
+      notifier.onTurnAfter({ agent, turnId, outcome });
+    }),
+    server.addHook("agent.close.after", async ({ agent }, context) => {
+      hookContext = context;
+      notifier.onCloseAfter({ agent });
+    }),
+    server.addHook("agent.archive.after", async ({ agent }, context) => {
+      hookContext = context;
+      notifier.onArchiveAfter({ agent });
+    }),
+  ];
+
+  return () => {
+    for (const dispose of unregister) dispose();
+    notifier.cleanup();
+  };
+}

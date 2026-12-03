@@ -1,0 +1,42 @@
+{
+  "name": "paseo-knock",
+  "private": true,
+  "version": "0.1.0",
+  "files": [
+    "paseo-plugin.json",
+    "OVERVIEW.md",
+    "OVERVIEW.*.md",
+    "README.md",
+    "LICENSE",
+    "index.server.ts",
+    "server/",
+    "tsconfig.json"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test test/*.test.ts"
+  },
+  "devDependencies": {
+    "@getpaseo/plugin": "0.18.2",
+    "@types/node": "^24.10.1",
+    "tsx": "^4.21.0",
+    "typescript": "^5.9.3"
+  },
+  "description": "Orchestrator-aware notifications for Paseo: stay quiet while subagents work, knock when done or stuck.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/PengDeng-Cyber/paseo-knock.git"
+  },
+  "homepage": "https://github.com/PengDeng-Cyber/paseo-knock#readme",
+  "bugs": {
+    "url": "https://github.com/PengDeng-Cyber/paseo-knock/issues"
+  },
+  "keywords": [
+    "paseo",
+    "paseo-plugin",
+    "notifications",
+    "subagents",
+    "orchestrator"
+  ]
+}

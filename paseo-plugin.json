@@ -1,0 +1,8 @@
+{
+  "id": "knock",
+  "name": "Knock",
+  "description": "Orchestrator-aware notifications for Paseo: stay quiet while subagents work, knock when done or stuck.",
+  "requirements": {
+    "paseo": ">=0.18.2"
+  }
+}
