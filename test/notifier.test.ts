@@ -177,6 +177,7 @@ function assertNoTrackedState(notifier: ReturnType<typeof createSmartNotifier>):
     retryCounts: 0,
     runningAgents: 0,
     notifiedStuckTurns: 0,
+    loggedStuckSuppressed: 0,
     stuckObservations: 0,
     inFlightStuckSends: 0,
     invalidatedDuringSweep: 0,
@@ -586,8 +587,10 @@ test("an in-flight fallback is invalidated by turn.before", async () => {
 });
 
 test("fallback retries a transient list failure and sends after recovery", async () => {
+  const logs: string[] = [];
   const { scheduler, reader, notifications, notifier } = createHarness({
     fallbackRetryDelaysMs: [1_000, 2_000, 4_000],
+    logger: (line) => logs.push(line),
   });
   reader.agents = [
     listedAgent("parent", { title: "Parent" }),
@@ -614,6 +617,7 @@ test("fallback retries a transient list failure and sends after recovery", async
 
   await scheduler.advance(FALLBACK_DEBOUNCE_MS);
   assert.equal(notifications.sent.length, 0);
+  assert.ok(logs.includes("event=fallback.error agentId=parent reason=list-failed"));
 
   await scheduler.advance(999);
   assert.equal(notifications.sent.length, 0);
@@ -624,8 +628,10 @@ test("fallback retries a transient list failure and sends after recovery", async
 });
 
 test("fallback retries are bounded and clean up suppressed state", async () => {
+  const logs: string[] = [];
   const { scheduler, reader, notifications, notifier } = createHarness({
     fallbackRetryDelaysMs: [100, 200, 300],
+    logger: (line) => logs.push(line),
   });
   reader.agents = [
     listedAgent("parent", { title: "Parent" }),
@@ -657,6 +663,7 @@ test("fallback retries are bounded and clean up suppressed state", async () => {
 
   assert.equal(notifications.sent.length, 0);
   assert.equal(scheduler.size, 0);
+  assert.ok(logs.includes("event=retry.exhausted agentId=parent"));
 
   notifier.onTurnAfter({
     agent: hookAgent("child", { parentAgentId: "parent" }),
@@ -674,7 +681,10 @@ test("fallback clears suppressed state when the root is missing or closed", asyn
 
   for (const [name, finalAgents] of cases) {
     await t.test(name, async () => {
-      const { scheduler, reader, notifications, notifier } = createHarness();
+      const logs: string[] = [];
+      const { scheduler, reader, notifications, notifier } = createHarness({
+        logger: (line) => logs.push(line),
+      });
       reader.agents = [
         listedAgent("parent", { title: "Parent" }),
         childAgent("child", "parent", { status: "running" }),
@@ -697,6 +707,9 @@ test("fallback clears suppressed state when the root is missing or closed", asyn
 
       assert.equal(notifications.sent.length, 0);
       assert.equal(scheduler.size, 0);
+      assert.ok(
+        logs.includes(`event=fallback.skipped agentId=parent reason=${name === "missing" ? "missing" : "ineligible"}`),
+      );
 
       notifier.onTurnAfter({
         agent: hookAgent("child", { parentAgentId: "parent" }),
@@ -1917,4 +1930,323 @@ test("a stale sweep snapshot for an older turn does not notify after a new turn 
   assert.equal(notifier.getTrackedStateSize().runningAgents, 1);
   assert.equal(notifier.getTrackedStateSize().stuckObservations, 0);
   notifier.cleanup();
+});
+
+test("finish and fallback log active-descendant suppression with bounded child prefixes", async () => {
+  const logs: string[] = [];
+  const { scheduler, reader, notifications, notifier } = createHarness({ logger: (line) => logs.push(line) });
+  reader.agents = [
+    listedAgent("parent"),
+    childAgent("11111111-child", "parent", { status: "running" }),
+    childAgent("22222222-child", "parent", { status: "initializing" }),
+    childAgent("33333333-child", "parent", { status: "running" }),
+    childAgent("44444444-child", "parent", { status: "running" }),
+    childAgent("55555555-child", "parent", { status: "running" }),
+  ];
+
+  notifier.onTurnAfter({
+    agent: hookAgent("parent"),
+    turnId: "turn-1",
+    outcome: { kind: "completed" },
+  });
+  await scheduler.advance(TURN_DEBOUNCE_MS);
+  await scheduler.advance(FALLBACK_DEBOUNCE_MS);
+
+  assert.equal(notifications.sent.length, 0);
+  assert.ok(
+    logs.includes(
+      "event=finish.suppressed agentId=parent turnId=turn-1 reason=active-descendants count=5 children=11111111,22222222,33333333,44444444",
+    ),
+  );
+  assert.ok(
+    logs.includes(
+      "event=fallback.suppressed agentId=parent reason=active-descendants count=5 children=11111111,22222222,33333333,44444444",
+    ),
+  );
+  assert.equal(logs.some((line) => line.includes("55555555")), false);
+  notifier.cleanup();
+});
+
+test("finish logs skipped and analysis suppression decisions", async (t) => {
+  await t.test("missing", async () => {
+    const logs: string[] = [];
+    const { scheduler, notifier } = createHarness({ logger: (line) => logs.push(line) });
+    notifier.onTurnAfter({ agent: hookAgent("parent"), turnId: "turn-1", outcome: { kind: "completed" } });
+    await scheduler.advance(TURN_DEBOUNCE_MS);
+    assert.ok(logs.includes("event=finish.skipped agentId=parent turnId=turn-1 reason=missing"));
+    notifier.cleanup();
+  });
+
+  await t.test("ineligible", async () => {
+    const logs: string[] = [];
+    const { scheduler, reader, notifier } = createHarness({ logger: (line) => logs.push(line) });
+    reader.agents = [listedAgent("parent", { status: "closed" })];
+    notifier.onTurnAfter({ agent: hookAgent("parent"), turnId: "turn-1", outcome: { kind: "completed" } });
+    await scheduler.advance(TURN_DEBOUNCE_MS);
+    assert.ok(logs.includes("event=finish.skipped agentId=parent turnId=turn-1 reason=ineligible"));
+    notifier.cleanup();
+  });
+
+  await t.test("superseded", async () => {
+    const logs: string[] = [];
+    const { scheduler, reader, notifier } = createHarness({ logger: (line) => logs.push(line) });
+    reader.agents = [listedAgent("parent")];
+    reader.timeline = [timelineEntry("newer-turn", "assistant_message", "Newer result")];
+    notifier.onTurnAfter({ agent: hookAgent("parent"), turnId: "turn-1", outcome: { kind: "completed" } });
+    await scheduler.advance(TURN_DEBOUNCE_MS);
+    assert.ok(logs.includes("event=finish.suppressed agentId=parent turnId=turn-1 reason=superseded"));
+    notifier.cleanup();
+  });
+
+  await t.test("tool-only", async () => {
+    const logs: string[] = [];
+    const { scheduler, reader, notifier } = createHarness({ logger: (line) => logs.push(line) });
+    reader.agents = [listedAgent("parent")];
+    reader.timeline = [timelineEntry("turn-1", "tool_call")];
+    notifier.onTurnAfter({ agent: hookAgent("parent"), turnId: "turn-1", outcome: { kind: "completed" } });
+    await scheduler.advance(TURN_DEBOUNCE_MS);
+    assert.ok(logs.includes("event=finish.suppressed agentId=parent turnId=turn-1 reason=tool-only"));
+    notifier.cleanup();
+  });
+});
+
+test("reader failures log sanitized metadata and finish errors", async () => {
+  const logs: string[] = [];
+  const { scheduler, reader, notifications, notifier } = createHarness({ logger: (line) => logs.push(line) });
+  const readerError = Object.assign(new Error("sensitive payload must not be logged"), {
+    name: "ReaderFailure",
+    code: "E_READER",
+  });
+  reader.listError = readerError;
+
+  notifier.onTurnAfter({ agent: hookAgent("parent"), turnId: "turn-1", outcome: { kind: "completed" } });
+  await scheduler.advance(TURN_DEBOUNCE_MS);
+
+  assert.equal(notifications.sent.length, 0);
+  assert.ok(
+    logs.includes("event=reader.error op=listActiveAgents errorName=ReaderFailure errorCode=E_READER"),
+  );
+  assert.ok(logs.includes("event=finish.error agentId=parent turnId=turn-1 reason=list-failed"));
+  assert.equal(logs.some((line) => line.includes("sensitive payload")), false);
+  notifier.cleanup();
+});
+
+test("timeline reader errors and null responses are logged for finish and stuck inspection", async (t) => {
+  await t.test("finish throw", async () => {
+    const logs: string[] = [];
+    const { scheduler, reader, notifier } = createHarness({ logger: (line) => logs.push(line) });
+    reader.agents = [listedAgent("parent")];
+    reader.timelineError = Object.assign(new Error("private timeline"), { name: "TimelineFailure" });
+    notifier.onTurnAfter({ agent: hookAgent("parent"), turnId: "turn-1", outcome: { kind: "completed" } });
+    await scheduler.advance(TURN_DEBOUNCE_MS);
+    assert.ok(
+      logs.includes("event=reader.error op=readTimelineTail agentId=parent errorName=TimelineFailure"),
+    );
+    assert.equal(logs.some((line) => line.includes("private timeline")), false);
+    notifier.cleanup();
+  });
+
+  await t.test("finish null", async () => {
+    const logs: string[] = [];
+    const { scheduler, reader, notifier } = createHarness({ logger: (line) => logs.push(line) });
+    reader.agents = [listedAgent("parent")];
+    reader.timeline = null;
+    notifier.onTurnAfter({ agent: hookAgent("parent"), turnId: "turn-1", outcome: { kind: "completed" } });
+    await scheduler.advance(TURN_DEBOUNCE_MS);
+    assert.ok(logs.includes("event=reader.error op=readTimelineTail agentId=parent"));
+    notifier.cleanup();
+  });
+
+  await t.test("stuck throw", async () => {
+    const logs: string[] = [];
+    const { scheduler, reader, notifier } = createHarness({ logger: (line) => logs.push(line) });
+    const turnId = "turn-stuck";
+    reader.agents = [
+      listedAgent("worker", {
+        status: "running",
+        updatedAt: isoAt(scheduler.now - 70_000),
+        activeTurn: { turnId, startedAt: isoAt(scheduler.now - 120_000) },
+      }),
+    ];
+    reader.timelineError = Object.assign(new Error("private stuck timeline"), { name: "StuckReaderFailure" });
+    notifier.onTurnBefore({ turnId: null, agent: hookAgent("worker") });
+    await scheduler.advance(STUCK_SWEEP_INTERVAL_MS);
+    assert.ok(
+      logs.includes("event=reader.error op=readTimelineTail agentId=worker errorName=StuckReaderFailure"),
+    );
+    assert.equal(logs.some((line) => line.includes("private stuck timeline")), false);
+    notifier.cleanup();
+  });
+
+  await t.test("stuck null", async () => {
+    const logs: string[] = [];
+    const { scheduler, reader, notifications, notifier } = createHarness({
+      logger: (line) => logs.push(line),
+    });
+    const turnId = "turn-stuck";
+    reader.agents = [
+      listedAgent("worker", {
+        status: "running",
+        updatedAt: isoAt(scheduler.now - 70_000),
+        activeTurn: { turnId, startedAt: isoAt(scheduler.now - 120_000) },
+      }),
+    ];
+    reader.timelines.set("worker", null);
+    notifier.onTurnBefore({ turnId: null, agent: hookAgent("worker") });
+    await scheduler.advance(STUCK_SWEEP_INTERVAL_MS);
+    assert.ok(logs.includes("event=reader.error op=readTimelineTail agentId=worker"));
+    assert.equal(notifications.sent.length, 0);
+    notifier.cleanup();
+  });
+});
+
+test("notification send logs include turn ids for finish and stuck decisions", async () => {
+  const logs: string[] = [];
+  const { scheduler, reader, notifier } = createHarness({ logger: (line) => logs.push(line) });
+  const turnId = "turn-stuck";
+  reader.agents = [
+    listedAgent("worker", {
+      status: "running",
+      updatedAt: isoAt(scheduler.now - 70_000),
+      activeTurn: { turnId, startedAt: isoAt(scheduler.now - 120_000) },
+    }),
+  ];
+  reader.timelines.set("worker", [
+    timelineEntry(turnId, "tool_call", undefined, {
+      timestamp: isoAt(scheduler.now - 90_000),
+      status: "running",
+      callId: "call-1",
+    }),
+    timelineEntry(turnId, "assistant_message", "Waiting on the shell.", {
+      timestamp: isoAt(scheduler.now - 70_000),
+    }),
+  ]);
+
+  notifier.onTurnBefore({ turnId: null, agent: hookAgent("worker") });
+  await scheduler.advance(STUCK_SWEEP_INTERVAL_MS * 2);
+  assert.ok(
+    logs.includes(
+      `event=notification.send agentId=worker turnId=${turnId} kind=stuck status=sent`,
+    ),
+  );
+
+  reader.agents = [listedAgent("worker")];
+  notifier.onTurnAfter({ agent: hookAgent("worker"), turnId, outcome: { kind: "completed" } });
+  assert.ok(
+    logs.includes(`event=finish.suppressed agentId=worker turnId=${turnId} reason=already-notified-stuck`),
+  );
+  assert.equal(
+    logs.filter((line) => line.includes("event=notification.send") && line.includes("kind=finish")).length,
+    0,
+  );
+});
+
+test("notification send logs use turnId none when the turn is unavailable", async () => {
+  const logs: string[] = [];
+  const { scheduler, reader, notifier } = createHarness({ logger: (line) => logs.push(line) });
+  reader.agents = [listedAgent("parent")];
+
+  notifier.onTurnAfter({ agent: hookAgent("parent"), turnId: null, outcome: { kind: "completed" } });
+  await scheduler.advance(TURN_DEBOUNCE_MS);
+
+  assert.ok(logs.includes("event=notification.send agentId=parent turnId=none kind=finish status=sent"));
+  notifier.cleanup();
+});
+
+test("stuck suppression is logged once per turn transition and leaves no tracked leak", async (t) => {
+  await t.test("multiple sweeps and a new turn", async () => {
+    const logs: string[] = [];
+    const { scheduler, reader, notifier } = createHarness({ logger: (line) => logs.push(line) });
+    const child = childAgent("child", "parent", {
+      status: "running",
+      updatedAt: isoAt(scheduler.now),
+    });
+    reader.agents = [
+      listedAgent("parent", {
+        status: "running",
+        updatedAt: isoAt(scheduler.now - 70_000),
+        activeTurn: { turnId: "turn-1", startedAt: isoAt(scheduler.now - 120_000) },
+      }),
+      child,
+    ];
+
+    notifier.onTurnBefore({ turnId: null, agent: hookAgent("parent") });
+    await scheduler.advance(STUCK_SWEEP_INTERVAL_MS * 3);
+    assert.equal(
+      logs.filter((line) => line.includes("event=stuck.suppressed") && line.includes("turnId=turn-1")).length,
+      1,
+    );
+    assert.equal(notifier.getTrackedStateSize().loggedStuckSuppressed, 1);
+
+    reader.agents[0] = listedAgent("parent", {
+      status: "running",
+      updatedAt: isoAt(scheduler.now - 70_000),
+      activeTurn: { turnId: "turn-2", startedAt: isoAt(scheduler.now - 120_000) },
+    });
+    notifier.onTurnBefore({ turnId: "turn-2", agent: hookAgent("parent") });
+    await scheduler.advance(STUCK_SWEEP_INTERVAL_MS * 2);
+    assert.equal(
+      logs.filter((line) => line.includes("event=stuck.suppressed") && line.includes("turnId=turn-2")).length,
+      1,
+    );
+    assert.equal(notifier.getTrackedStateSize().loggedStuckSuppressed, 1);
+
+    notifier.onCloseAfter({ agent: hookAgent("parent") });
+    assertNoTrackedState(notifier);
+    assert.equal(scheduler.size, 0);
+  });
+
+  await t.test("descendants clearing clears the suppression marker before the idle threshold", async () => {
+    const { scheduler, reader, notifier } = createHarness();
+    reader.agents = [
+      listedAgent("parent", {
+        status: "running",
+        updatedAt: isoAt(scheduler.now - 70_000),
+        activeTurn: { turnId: "turn-1", startedAt: isoAt(scheduler.now - 120_000) },
+      }),
+      childAgent("child", "parent", { status: "running" }),
+    ];
+
+    notifier.onTurnBefore({ turnId: null, agent: hookAgent("parent") });
+    await scheduler.advance(STUCK_SWEEP_INTERVAL_MS);
+    assert.equal(notifier.getTrackedStateSize().loggedStuckSuppressed, 1);
+
+    reader.agents = [
+      listedAgent("parent", {
+        status: "running",
+        updatedAt: isoAt(scheduler.now),
+        activeTurn: { turnId: "turn-1", startedAt: isoAt(scheduler.now - 120_000) },
+      }),
+      childAgent("child", "parent", { status: "idle" }),
+    ];
+    await scheduler.advance(STUCK_SWEEP_INTERVAL_MS);
+    assert.equal(notifier.getTrackedStateSize().loggedStuckSuppressed, 0);
+    notifier.cleanup();
+    assertNoTrackedState(notifier);
+  });
+
+  for (const lifecycle of ["close", "archive", "cleanup"] as const) {
+    await t.test(`zero leak after ${lifecycle}`, async () => {
+      const { scheduler, reader, notifier } = createHarness();
+      reader.agents = [
+        listedAgent("parent", {
+          status: "running",
+          updatedAt: isoAt(scheduler.now - 70_000),
+          activeTurn: { turnId: "turn-1", startedAt: isoAt(scheduler.now - 120_000) },
+        }),
+        childAgent("child", "parent", { status: "running" }),
+      ];
+
+      notifier.onTurnBefore({ turnId: null, agent: hookAgent("parent") });
+      await scheduler.advance(STUCK_SWEEP_INTERVAL_MS);
+      assert.equal(notifier.getTrackedStateSize().loggedStuckSuppressed, 1);
+
+      if (lifecycle === "close") notifier.onCloseAfter({ agent: hookAgent("parent") });
+      if (lifecycle === "archive") notifier.onArchiveAfter({ agent: hookAgent("parent") });
+      if (lifecycle === "cleanup") notifier.cleanup();
+
+      assertNoTrackedState(notifier);
+      assert.equal(scheduler.size, 0);
+    });
+  }
 });

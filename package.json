@@ -14,7 +14,8 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test test/*.test.ts"
+    "test": "tsx --test test/*.test.ts",
+    "health": "tsx scripts/health.ts"
   },
   "devDependencies": {
     "@getpaseo/plugin": "0.18.2",

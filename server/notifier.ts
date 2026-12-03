@@ -98,6 +98,7 @@ export interface TrackedStateSize {
   readonly retryCounts: number;
   readonly runningAgents: number;
   readonly notifiedStuckTurns: number;
+  readonly loggedStuckSuppressed: number;
   readonly stuckObservations: number;
   readonly inFlightStuckSends: number;
   readonly invalidatedDuringSweep: number;
@@ -138,7 +139,7 @@ type SnapshotResult =
   | { readonly kind: "error" }
   | { readonly kind: "missing" }
   | { readonly kind: "ineligible" }
-  | { readonly kind: "active"; readonly root: AgentSnapshot }
+  | { readonly kind: "active"; readonly root: AgentSnapshot; readonly activeIds: readonly string[] }
   | { readonly kind: "clear"; readonly root: AgentSnapshot };
 
 const systemScheduler: TimerScheduler = {
@@ -167,6 +168,7 @@ export function createSmartNotifier(options: SmartNotifierOptions): SmartNotifie
   const activeTokens = new Map<string, number>();
   const runningAgents = new Map<string, string | null>();
   const notifiedStuckTurns = new Map<string, string>();
+  const loggedStuckSuppressed = new Map<string, string>();
   const stuckObservations = new Map<string, StuckObservation>();
   const inFlightStuckSends = new Map<string, InFlightStuckSend>();
   const invalidatedDuringSweep = new Set<string>();
@@ -247,6 +249,7 @@ export function createSmartNotifier(options: SmartNotifierOptions): SmartNotifie
     const retryCount = retryCounts.get(rootId) ?? 0;
     const retryDelay = fallbackRetryDelaysMs[retryCount];
     if (retryDelay === undefined) {
+      logger(`event=retry.exhausted agentId=${rootId}`);
       clearRootState(rootId, token);
       return;
     }
@@ -295,6 +298,7 @@ export function createSmartNotifier(options: SmartNotifierOptions): SmartNotifie
 
   function clearStuckAgentState(agentId: string): void {
     notifiedStuckTurns.delete(agentId);
+    loggedStuckSuppressed.delete(agentId);
     stuckObservations.delete(agentId);
     removeRunningAgent(agentId);
   }
@@ -312,25 +316,27 @@ export function createSmartNotifier(options: SmartNotifierOptions): SmartNotifie
         cursor = result.nextCursor;
       }
       return byId;
-    } catch {
+    } catch (error) {
+      logReaderError("listActiveAgents", undefined, error);
       return null;
     }
   }
 
-  function descendantsAreActive(rootId: string, byId: Map<string, AgentSnapshot>): boolean {
+  function activeDescendantIds(rootId: string, byId: Map<string, AgentSnapshot>): string[] {
     const childrenByParent = buildChildrenByParent(byId);
     const queue = [rootId];
     const visited = new Set(queue);
+    const activeIds: string[] = [];
     while (queue.length > 0) {
       const currentId = queue.shift()!;
       for (const child of childrenByParent.get(currentId) ?? []) {
         if (visited.has(child.id)) continue;
         visited.add(child.id);
-        if (isAgentActive(child)) return true;
+        if (isAgentActive(child)) activeIds.push(child.id);
         queue.push(child.id);
       }
     }
-    return false;
+    return activeIds;
   }
 
   function hasGenuinelyActiveDescendant(rootId: string, byId: Map<string, AgentSnapshot>): boolean {
@@ -377,11 +383,17 @@ export function createSmartNotifier(options: SmartNotifierOptions): SmartNotifie
     if (root.archivedAt || root.background === true || root.status !== "idle" || Boolean(root.activeTurn)) {
       return { kind: "ineligible" };
     }
-    if (descendantsAreActive(rootId, byId)) return { kind: "active", root };
+    const activeIds = activeDescendantIds(rootId, byId);
+    if (activeIds.length > 0) return { kind: "active", root, activeIds };
     return { kind: "clear", root };
   }
 
-  async function deliverNotification(rootId: string, token: number, input: NotificationInput): Promise<void> {
+  async function deliverNotification(
+    rootId: string,
+    turnId: string | null,
+    token: number,
+    input: NotificationInput,
+  ): Promise<void> {
     if (!isCurrent(rootId, token)) return;
     let result: NotificationSendResult | null = null;
     try {
@@ -392,12 +404,12 @@ export function createSmartNotifier(options: SmartNotifierOptions): SmartNotifie
     if (!isCurrent(rootId, token)) return;
 
     if (result?.status === "sent" || result?.status === "deduplicated") {
-      logNotificationResult(rootId, input, result.status);
+      logNotificationResult(rootId, turnId, input, result.status);
       clearRootState(rootId, token);
       return;
     }
-    logNotificationResult(rootId, input, result?.status ?? "rejected");
-    scheduleRetry(rootId, token, () => deliverNotification(rootId, token, input));
+    logNotificationResult(rootId, turnId, input, result?.status ?? "rejected");
+    scheduleRetry(rootId, token, () => deliverNotification(rootId, turnId, token, input));
   }
 
   async function deliverStuckNotification(
@@ -425,12 +437,12 @@ export function createSmartNotifier(options: SmartNotifierOptions): SmartNotifie
       if (!inFlight.turnEnded) {
         notifiedStuckTurns.set(agentId, turnId);
       }
-      logNotificationResult(agentId, input, result.status);
+      logNotificationResult(agentId, turnId, input, result.status);
       clearRootState(agentId, token);
       return;
     }
 
-    logNotificationResult(agentId, input, result?.status ?? "rejected");
+    logNotificationResult(agentId, turnId, input, result?.status ?? "rejected");
     if (inFlight.turnEnded) {
       if (inFlight.deferredFinish) {
         resetRootState(agentId);
@@ -449,11 +461,20 @@ export function createSmartNotifier(options: SmartNotifierOptions): SmartNotifie
 
     const inspection = await inspectRoot(rootId, isStillCurrent);
     if (!isStillCurrent()) return;
-    if (inspection.kind === "error" || inspection.kind === "missing" || inspection.kind === "ineligible") {
+    if (inspection.kind === "error") {
+      logger(`event=finish.error agentId=${rootId} turnId=${turnId ?? "none"} reason=list-failed`);
+      finishCycle(rootId, token);
+      return;
+    }
+    if (inspection.kind === "missing" || inspection.kind === "ineligible") {
+      logger(`event=finish.skipped agentId=${rootId} turnId=${turnId ?? "none"} reason=${inspection.kind}`);
       finishCycle(rootId, token);
       return;
     }
     if (inspection.kind === "active") {
+      logger(
+        `event=finish.suppressed agentId=${rootId} turnId=${turnId ?? "none"} reason=active-descendants ${activeDescendantLogFields(inspection.activeIds)}`,
+      );
       suppressedParents.set(rootId, {
         title: fallbackTitle(inspection.root.title),
         turnId,
@@ -467,7 +488,9 @@ export function createSmartNotifier(options: SmartNotifierOptions): SmartNotifie
     let entries: readonly TimelineEntry[] | null = null;
     try {
       entries = await options.reader.readTimelineTail(rootId);
-    } catch {
+      if (entries === null) logReaderError("readTimelineTail", rootId);
+    } catch (error) {
+      logReaderError("readTimelineTail", rootId, error);
       entries = null;
     }
     if (!isStillCurrent()) return;
@@ -476,10 +499,12 @@ export function createSmartNotifier(options: SmartNotifierOptions): SmartNotifie
     if (turnId !== null && entries !== null) {
       const analysis = analyzeTimeline(entries, turnId);
       if (analysis.superseded) {
+        logger(`event=finish.suppressed agentId=${rootId} turnId=${turnId} reason=superseded`);
         finishCycle(rootId, token);
         return;
       }
       if (analysis.text.length === 0 && analysis.hasToolCall) {
+        logger(`event=finish.suppressed agentId=${rootId} turnId=${turnId} reason=tool-only`);
         finishCycle(rootId, token);
         return;
       }
@@ -487,7 +512,7 @@ export function createSmartNotifier(options: SmartNotifierOptions): SmartNotifie
     }
 
     if (!isStillCurrent()) return;
-    await deliverNotification(rootId, token, {
+    await deliverNotification(rootId, turnId, token, {
       title: notificationTitle(root.title),
       body: notificationBody(body),
       key: notificationKey(turnId ? `finish:${rootId}:${turnId}` : `finish:${rootId}`),
@@ -503,21 +528,26 @@ export function createSmartNotifier(options: SmartNotifierOptions): SmartNotifie
     if (!isStillCurrent() || !suppressedParents.has(rootId)) return;
 
     if (inspection.kind === "error") {
+      logger(`event=fallback.error agentId=${rootId} reason=list-failed`);
       scheduleRetry(rootId, token, () => runFallback(rootId, token));
       return;
     }
     if (inspection.kind === "missing" || inspection.kind === "ineligible") {
+      logger(`event=fallback.skipped agentId=${rootId} reason=${inspection.kind}`);
       clearRootState(rootId, token);
       return;
     }
     if (inspection.kind === "active") {
+      logger(
+        `event=fallback.suppressed agentId=${rootId} reason=active-descendants ${activeDescendantLogFields(inspection.activeIds)}`,
+      );
       finishCycle(rootId, token);
       return;
     }
 
     const stored = suppressedParents.get(rootId);
     if (!isStillCurrent() || !stored) return;
-    await deliverNotification(rootId, token, {
+    await deliverNotification(rootId, stored.turnId, token, {
       title: notificationTitle(inspection.root.title ?? stored.title ?? "Agent finished"),
       body: "All subagents finished",
       key: notificationKey(`subagents-done:${rootId}`),
@@ -538,6 +568,7 @@ export function createSmartNotifier(options: SmartNotifierOptions): SmartNotifie
       ) {
         runningAgents.delete(agentId);
         stuckObservations.delete(agentId);
+        loggedStuckSuppressed.delete(agentId);
       }
     }
     if (runningAgents.size === 0) stopStuckSweepIfIdle();
@@ -591,18 +622,29 @@ export function createSmartNotifier(options: SmartNotifierOptions): SmartNotifie
     if (notifiedStuckTurns.get(agent.id) === turnId) return;
 
     const referenceTime = parseIso(agent.updatedAt) ?? parseIso(agent.activeTurn.startedAt);
-    if (referenceTime === null || now() - referenceTime < stuckWithRunningToolMs) return;
+    const minimumIdleReached = referenceTime !== null && now() - referenceTime >= stuckWithRunningToolMs;
+    const suppressedByDescendants =
+      (loggedStuckSuppressed.has(agent.id) || minimumIdleReached) &&
+      !agent.labels?.[parentAgentIdLabel] &&
+      hasGenuinelyActiveDescendant(agent.id, byId);
+    if (!suppressedByDescendants) loggedStuckSuppressed.delete(agent.id);
+    if (!minimumIdleReached) return;
     if (activeTokens.has(agent.id)) return;
 
-    if (!agent.labels?.[parentAgentIdLabel] && hasGenuinelyActiveDescendant(agent.id, byId)) {
-      logger(`event=stuck.suppressed agentId=${agent.id} reason=active-descendants`);
+    if (suppressedByDescendants) {
+      if (loggedStuckSuppressed.get(agent.id) !== turnId) {
+        logger(`event=stuck.suppressed agentId=${agent.id} turnId=${turnId} reason=active-descendants`);
+        loggedStuckSuppressed.set(agent.id, turnId);
+      }
       return;
     }
 
     let entries: readonly TimelineEntry[] | null = null;
     try {
       entries = await options.reader.readTimelineTail(agent.id);
-    } catch {
+      if (entries === null) logReaderError("readTimelineTail", agent.id);
+    } catch (error) {
+      logReaderError("readTimelineTail", agent.id, error);
       return;
     }
     if (
@@ -718,8 +760,15 @@ export function createSmartNotifier(options: SmartNotifierOptions): SmartNotifie
     return truncate(value.trim(), MAX_NOTIFICATION_KEY_LENGTH, false);
   }
 
-  function logNotificationResult(agentId: string, input: NotificationInput, status: string): void {
-    logger(`event=notification.send agentId=${agentId} kind=${notificationKind(input)} status=${status}`);
+  function logNotificationResult(
+    agentId: string,
+    turnId: string | null,
+    input: NotificationInput,
+    status: string,
+  ): void {
+    logger(
+      `event=notification.send agentId=${agentId} turnId=${turnId ?? "none"} kind=${notificationKind(input)} status=${status}`,
+    );
   }
 
   function notificationKind(input: NotificationInput): string {
@@ -728,12 +777,38 @@ export function createSmartNotifier(options: SmartNotifierOptions): SmartNotifie
     return "finish";
   }
 
+  function activeDescendantLogFields(activeIds: readonly string[]): string {
+    const children = activeIds.slice(0, 4).map((id) => id.slice(0, 8)).join(",");
+    return `count=${activeIds.length} children=${children || "none"}`;
+  }
+
+  function logReaderError(op: "listActiveAgents" | "readTimelineTail", agentId?: string, error?: unknown): void {
+    const fields = ["event=reader.error", `op=${op}`];
+    if (agentId) fields.push(`agentId=${agentId}`);
+    if (error !== undefined) fields.push(...sanitizedErrorFields(error));
+    logger(fields.join(" "));
+  }
+
+  function sanitizedErrorFields(error: unknown): string[] {
+    const record = typeof error === "object" && error !== null ? (error as Record<string, unknown>) : null;
+    const name = sanitizeErrorValue(record?.name) ?? "UnknownError";
+    const code = sanitizeErrorValue(record?.code);
+    return [`errorName=${name}`, ...(code ? [`errorCode=${code}`] : [])];
+  }
+
+  function sanitizeErrorValue(value: unknown): string | null {
+    if (typeof value !== "string" && typeof value !== "number") return null;
+    const sanitized = String(value).replace(/[^A-Za-z0-9_.:-]+/g, "_").slice(0, 48);
+    return sanitized || null;
+  }
+
   return {
     onTurnBefore({ agent, turnId }) {
       invalidateAgentDuringSweep(agent.id);
       inFlightStuckSends.delete(agent.id);
       resetRootState(agent.id);
       notifiedStuckTurns.delete(agent.id);
+      loggedStuckSuppressed.delete(agent.id);
       stuckObservations.delete(agent.id);
       addRunningAgent(agent, turnId);
       logger(`event=turn.before agentId=${agent.id}`);
@@ -748,6 +823,7 @@ export function createSmartNotifier(options: SmartNotifierOptions): SmartNotifie
           inFlightStuck.deferredFinish = { turnId };
         }
         notifiedStuckTurns.delete(agent.id);
+        loggedStuckSuppressed.delete(agent.id);
         stuckObservations.delete(agent.id);
         removeRunningAgent(agent.id);
         logger(`event=turn.after agentId=${agent.id} turnId=${turnId ?? "none"} outcome=${outcome.kind}`);
@@ -758,9 +834,15 @@ export function createSmartNotifier(options: SmartNotifierOptions): SmartNotifie
       const wasNotifiedStuck = turnId !== null && notifiedStuckTurns.get(agent.id) === turnId;
       resetRootState(agent.id);
       notifiedStuckTurns.delete(agent.id);
+      loggedStuckSuppressed.delete(agent.id);
       stuckObservations.delete(agent.id);
       removeRunningAgent(agent.id);
       logger(`event=turn.after agentId=${agent.id} turnId=${turnId ?? "none"} outcome=${outcome.kind}`);
+      if (wasNotifiedStuck) {
+        logger(
+          `event=finish.suppressed agentId=${agent.id} turnId=${turnId} reason=already-notified-stuck`,
+        );
+      }
 
       if (agent.background && agent.parentAgentId === null) return;
       if (agent.parentAgentId !== null) {
@@ -795,6 +877,7 @@ export function createSmartNotifier(options: SmartNotifierOptions): SmartNotifie
         retryCounts: retryCounts.size,
         runningAgents: runningAgents.size,
         notifiedStuckTurns: notifiedStuckTurns.size,
+        loggedStuckSuppressed: loggedStuckSuppressed.size,
         stuckObservations: stuckObservations.size,
         inFlightStuckSends: inFlightStuckSends.size,
         invalidatedDuringSweep: invalidatedDuringSweep.size,
@@ -817,6 +900,7 @@ export function createSmartNotifier(options: SmartNotifierOptions): SmartNotifie
       activeTokens.clear();
       runningAgents.clear();
       notifiedStuckTurns.clear();
+      loggedStuckSuppressed.clear();
       stuckObservations.clear();
       inFlightStuckSends.clear();
       invalidatedDuringSweep.clear();
