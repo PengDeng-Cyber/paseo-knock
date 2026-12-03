@@ -991,9 +991,15 @@ function normalizeWhitespace(value: string): string {
 }
 
 function truncate(value: string, maxLength: number, withEllipsis: boolean): string {
-  const chars = Array.from(value);
-  if (chars.length <= maxLength) return value;
-  if (!withEllipsis || maxLength <= 0) return chars.slice(0, maxLength).join("");
-  if (maxLength === 1) return "…";
-  return `${chars.slice(0, maxLength - 1).join("")}…`;
+  if (value.length <= maxLength) return value;
+  if (maxLength <= 0) return "";
+  if (withEllipsis && maxLength === 1) return "…";
+
+  const budget = withEllipsis ? maxLength - 1 : maxLength;
+  let out = "";
+  for (const ch of value) {
+    if (out.length + ch.length > budget) break;
+    out += ch;
+  }
+  return withEllipsis ? `${out}…` : out;
 }

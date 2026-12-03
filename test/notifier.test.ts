@@ -4,6 +4,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import {
   FALLBACK_DEBOUNCE_MS,
   MAX_BODY_LENGTH,
+  MAX_TITLE_LENGTH,
   PARENT_AGENT_ID_LABEL,
   STUCK_AFTER_ASSISTANT_MS,
   STUCK_SWEEP_INTERVAL_MS,
@@ -251,6 +252,20 @@ function timelineEntry(
 
 function isoAt(ms: number): string {
   return new Date(ms).toISOString();
+}
+
+function hasLoneSurrogate(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = value.charCodeAt(index + 1);
+      if (next < 0xdc00 || next > 0xdfff) return true;
+      index += 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
 }
 
 async function flushAsyncWork(): Promise<void> {
@@ -1521,6 +1536,27 @@ test("stuck notifications use workspace titles and combine child context", async
     assert.equal(notifications.sent[0]?.title, "Workspace · Agent ti");
     assert.equal(Array.from(notifications.sent[0]!.title).length, 20);
   });
+});
+
+test("unicode notification text is bounded by UTF-16 length without splitting surrogate pairs", async () => {
+  const { scheduler, reader, notifications, notifier } = createHarness();
+  const emoji = "😀".repeat(200);
+  reader.agents = [listedAgent("parent", { title: emoji })];
+  reader.timeline = [timelineEntry("turn-1", "assistant_message", emoji)];
+
+  notifier.onTurnAfter({
+    agent: hookAgent("parent"),
+    turnId: "turn-1",
+    outcome: { kind: "completed" },
+  });
+  await scheduler.advance(TURN_DEBOUNCE_MS);
+
+  const notification = notifications.sent[0]!;
+  assert.ok(notification.title.length <= MAX_TITLE_LENGTH);
+  assert.ok(notification.body.length <= MAX_BODY_LENGTH);
+  assert.ok(notification.body.endsWith("…"));
+  assert.equal(hasLoneSurrogate(notification.title), false);
+  assert.equal(hasLoneSurrogate(notification.body), false);
 });
 
 test("stuck-running with an unresolved running tool sends one still-running notification and suppresses the late finish", async () => {
