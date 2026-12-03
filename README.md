@@ -60,6 +60,8 @@ flowchart TD
 | Consecutive unchanged observations | `2` | Require the same turn, text length, and last-entry timestamp across two sweeps. |
 | Bounded send retries | `1s / 2s / 4s` | Retry a rejected or rate-limited notification up to three times. |
 
+Notification headers use the workspace title and fall back to the agent title. Stuck child alerts use `<workspace> · <child>`. Knock writes full metadata-only turn decision and error logs locally, including `finish.suppressed`, `fallback.suppressed`, and `reader.error`.
+
 Legitimate long-running foreground commands and `reasoning` stay quiet. The stuck detector requires the latest entry in the active turn to be a static, non-empty `assistant_message`. While `terraform apply`, `pytest`, or `cargo build` is running, the latest entry is a `tool_call`; while the model is reasoning, it is a `reasoning` entry. Neither is eligible for a stuck alert. The normal finish path still applies when the turn completes.
 
 ## Quick Start
@@ -98,7 +100,7 @@ paseo plugin logs knock
 2026-12-03T05:43:31.789Z  stdout  [knock] event=stuck.detected agentId=7f2a... turnId=... reason=unresolved-running-tool thresholdMs=60000
 ```
 
-Logs include IDs, event names, reasons, and statuses. Message bodies and secrets are never logged.
+Logs include IDs, event names, reasons, statuses, and sanitized reader error names and codes. Message bodies and secrets are never logged.
 
 ## Privacy, Data Access & Limitations
 
@@ -106,7 +108,7 @@ Knock runs as a server-only subprocess. It reads local active-agent snapshots an
 
 - **Same-host Paseo subagents only.** Knock follows the `paseo.parent-agent-id` subtree. Cross-host and provider-native subagents are outside it.
 - **Paseo's presence and focus rules still apply.** The built-in 180-second suppression remains: when you are active on desktop or mobile within 3 minutes, Paseo delivers the notification in-app instead of as an OS push.
-- **Fixed thresholds in v0.1.0.** There is no settings UI; timing constants are fixed in this release.
+- **Fixed thresholds.** There is no settings UI; timing constants are fixed in this release.
 
 ## Local Development & Testing
 
@@ -118,9 +120,10 @@ npm run typecheck
 npm test
 paseo plugin install /absolute/path/to/paseo-knock
 paseo plugin reload knock
+npm run health
 ```
 
-Run `paseo plugin reload knock` after changing plugin source.
+Run `paseo plugin reload knock` after changing plugin source. Run `npm run health` to check the local plugin status, recent metadata-only decisions and delivery counts, and error totals; it exits non-zero when the plugin is unhealthy.
 
 ## License
 

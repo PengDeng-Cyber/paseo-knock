@@ -8,6 +8,8 @@ A stuck-running sweep runs only while tracked turns are active, so it does not p
 
 Notifications use Paseo's native `server.notifications.send` API with a declarative `open: { type: "agent", agentId }` target.
 
+Notification headers use the workspace title and fall back to the agent title; stuck child alerts use `<workspace> · <child>`. Knock logs metadata-only turn decisions and reader errors locally.
+
 ## Setup
 
 In Paseo notification settings, turn off the built-in `Agent finished` notification and keep `Agent permission`, `Agent error`, and `Plugins` enabled. No account, API token, or external tool is required. Knock supports macOS, Linux, and Windows daemons running Paseo 0.18.2 or newer.
