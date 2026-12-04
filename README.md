@@ -1,11 +1,17 @@
-# Knock (`paseo-knock`)
-
-> A server-only [Paseo](https://paseo.sh) plugin for orchestrator-aware notifications: stay quiet while your subagents work, and knock only when a task is truly finished — or stuck.
-
-[![Paseo >= 0.18.2](https://img.shields.io/badge/Paseo-%3E%3D%200.18.2-6F42C1?style=flat-square)](https://paseo.sh)
-[![Runtime: Server-only](https://img.shields.io/badge/Runtime-Server--only-0B7285?style=flat-square)](./paseo-plugin.json)
-[![Runtime dependencies: 0](https://img.shields.io/badge/Runtime%20dependencies-0-2F9E44?style=flat-square)](./package.json)
-[![License: MIT](https://img.shields.io/badge/License-MIT-2F9E44?style=flat-square)](./LICENSE)
+<div align="center">
+  <img src="./icon.png" alt="Knock" width="88" height="88" />
+  <h1>Knock (<code>paseo-knock</code>)</h1>
+  <p>
+    A server-only <a href="https://paseo.sh">Paseo</a> plugin for orchestrator-aware notifications:<br />
+    stay quiet while your subagents work, and knock only when a task is truly finished — or stuck.
+  </p>
+  <p>
+    <a href="https://paseo.sh"><img src="https://img.shields.io/badge/Paseo-%3E%3D%200.18.2-6F42C1?style=flat-square" alt="Paseo >= 0.18.2" /></a>
+    <a href="./paseo-plugin.json"><img src="https://img.shields.io/badge/Runtime-Server--only-0B7285?style=flat-square" alt="Runtime: Server-only" /></a>
+    <a href="./package.json"><img src="https://img.shields.io/badge/Runtime%20dependencies-0-2F9E44?style=flat-square" alt="Runtime dependencies: 0" /></a>
+    <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-2F9E44?style=flat-square" alt="License: MIT" /></a>
+  </p>
+</div>
 
 ## Why Knock? (The Multi-Agent Notification Problem)
 
