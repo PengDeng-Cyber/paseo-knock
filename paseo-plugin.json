@@ -3,12 +3,6 @@
   "name": "Knock",
   "description": "Orchestrator-aware notifications for Paseo: stay quiet while subagents work, knock when done or stuck.",
   "icon": "icon.png",
-  "translations": {
-    "zh-CN": {
-      "name": "Knock",
-      "description": "面向多 Agent 编排的 Paseo 通知插件：子 Agent 干活时保持安静，真正完成或卡住时才敲门通知。"
-    }
-  },
   "requirements": {
     "paseo": ">=0.18.2"
   }
