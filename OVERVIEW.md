@@ -1,21 +1,29 @@
-Knock replaces Paseo's per-turn `Agent finished` notifications with orchestrator-aware notifications. It stays quiet while Paseo subagents are still working, filters tool-only turns, and alerts when a turn has produced text but remains stuck in `running` because a background process is dangling.
+# Knock
 
-## How it works
+Orchestrator-aware notifications for Paseo.
 
-Knock listens to Paseo agent lifecycle hooks. After a top-level turn finishes, it waits 4 seconds, then checks the full same-host `paseo.parent-agent-id` subtree recursively. The notification is suppressed while any descendant is initializing, running, or holding an active turn. When a descendant finishes, a 10-second no-wakeup fallback check notifies the user if the parent has not resumed.
+Paseo's built-in `Agent finished` alert treats a parent that is waiting on subagents like a finished agent, so one task can produce an alert on every dispatch. Knock treats the same-host agent subtree as the unit of completion and sends one native notification when the work is done or stuck.
 
-A stuck-running sweep runs only while tracked turns are active, so it does not poll while idle. It treats an unresolved running tool as idle after 60 seconds and a completed or otherwise resolved tool call as idle after 180 seconds. A stuck turn must remain unchanged across two sweep observations before it sends a notification.
+## What it does
 
-Notifications use Paseo's native `server.notifications.send` API with a declarative `open: { type: "agent", agentId }` target.
-
-Notification headers use the workspace title and fall back to the agent title; stuck child alerts use `<workspace> · <child>`. Knock logs metadata-only turn decisions and reader errors locally.
+- **Quiet while subagents work.** Suppress a top-level notification while any descendant in the same-host subtree is initializing, running, or holding an active turn.
+- **Fallback when a parent never wakes.** After the subtree clears, a 10-second no-wakeup check sends one `All subagents finished` alert if the parent remains idle.
+- **No tool-only noise.** Skip top-level turns that contain tool calls but no assistant text.
+- **Catches turns stuck in running.** After two unchanged 30-second sweeps, flag a static final reply when an unresolved tool has run for 60 seconds, or when the turn has otherwise been idle for 180 seconds.
+- **Workspace-named deep links.** Use the workspace title, with the agent title as fallback, in notification headers; taps open the agent. Stuck child alerts use `<workspace> · <child>`.
 
 ## Setup
 
-In Paseo notification settings, turn off the built-in `Agent finished` notification and keep `Agent permission`, `Agent error`, and `Plugins` enabled. No account, API token, or external tool is required. Knock supports macOS, Linux, and Windows daemons running Paseo 0.18.2 or newer.
+- In Paseo notification settings, turn off the built-in `Agent finished` notification.
+- Keep `Agent permission`, `Agent error`, and `Plugins` enabled.
+- No account, API token, or external tool is required. Use Paseo 0.18.2 or later on macOS, Linux, or Windows.
 
 ## Data access, permissions, and limits
 
-Knock is a server-only plugin running in the Paseo daemon subprocess. It reads active agent snapshots and tail timeline entries locally, and dispatches notifications exclusively through Paseo's built-in notification channel. It makes no outbound network requests and collects no telemetry.
-
-Knock tracks same-host Paseo subagents only. Cross-host and provider-native subagents are outside its subtree, and Paseo's 180-second presence and focus rules still apply.
+- Knock is a server-only plugin and runs in the Paseo daemon subprocess.
+- It reads active-agent snapshots, tail timeline entries, and workspace titles locally.
+- It dispatches notifications only through Paseo's native `server.notifications.send` channel.
+- It makes zero outbound network requests and collects zero telemetry.
+- Subtree tracking is limited to same-host Paseo agents linked by `paseo.parent-agent-id`; cross-host and provider-native subagents are outside the boundary.
+- Paseo's 180-second presence and focus rules still apply, so active clients may receive a notification in-app instead of as an OS push.
+- Timing thresholds are fixed in this release; there is no settings UI.
