@@ -69,8 +69,10 @@ Legitimate long-running foreground commands and `reasoning` stay quiet. The stuc
 ### Step 1 — Install in Paseo
 
 ```sh
-paseo plugin add github:PengDeng-Cyber/paseo-knock
+paseo plugin add pengdeng-cyber/knock
 ```
+
+Published on the [Paseo plugin registry](https://paseo.sh/plugins) as `pengdeng-cyber/knock`. Install directly from GitHub with `paseo plugin add github:PengDeng-Cyber/paseo-knock` instead.
 
 Requires Paseo `>= 0.18.2`. Knock works on macOS, Linux, and Windows daemons. It has zero runtime dependencies and needs no external accounts or API keys.
 
