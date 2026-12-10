@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import {
+  CHILD_WAKEUP_GRACE_MS,
   FALLBACK_DEBOUNCE_MS,
+  MAX_WAKEUP_DEFERRALS,
   MAX_BODY_LENGTH,
   MAX_TITLE_LENGTH,
   PARENT_AGENT_ID_LABEL,
@@ -156,6 +158,7 @@ type HarnessOptions = Pick<
   | "stuckSweepIntervalMs"
   | "stuckWithRunningToolMs"
   | "stuckAfterAssistantMs"
+  | "childWakeupGraceMs"
   | "maxTitleLength"
   | "maxBodyLength"
   | "logger"
@@ -185,8 +188,27 @@ function createDeferred<T>(): Deferred<T> {
   return { promise, resolve, reject };
 }
 
-function assertNoTrackedState(notifier: ReturnType<typeof createSmartNotifier>): void {
-  assert.deepEqual(notifier.getTrackedStateSize(), {
+function assertNoTrackedState(
+  notifier: ReturnType<typeof createSmartNotifier>,
+  includeLiveRelations = false,
+): void {
+  const state = notifier.getTrackedStateSize();
+  assert.deepEqual(
+    {
+      activeTokens: state.activeTokens,
+      finishTimers: state.finishTimers,
+      fallbackTimers: state.fallbackTimers,
+      suppressedParents: state.suppressedParents,
+      retryCounts: state.retryCounts,
+      runningAgents: state.runningAgents,
+      notifiedStuckTurns: state.notifiedStuckTurns,
+      loggedStuckSuppressed: state.loggedStuckSuppressed,
+      stuckObservations: state.stuckObservations,
+      inFlightStuckSends: state.inFlightStuckSends,
+      invalidatedDuringSweep: state.invalidatedDuringSweep,
+      stuckSweepActive: state.stuckSweepActive,
+    },
+    {
     activeTokens: 0,
     finishTimers: 0,
     fallbackTimers: 0,
@@ -199,7 +221,18 @@ function assertNoTrackedState(notifier: ReturnType<typeof createSmartNotifier>):
     inFlightStuckSends: 0,
     invalidatedDuringSweep: 0,
     stuckSweepActive: false,
-  });
+    },
+  );
+  if (includeLiveRelations) {
+    assert.deepEqual(
+      {
+        knownParents: state.knownParents,
+        knownTopLevelAgents: state.knownTopLevelAgents,
+        recentChildTerminalAt: state.recentChildTerminalAt,
+      },
+      { knownParents: 0, knownTopLevelAgents: 0, recentChildTerminalAt: 0 },
+    );
+  }
 }
 
 function listedAgent(id: string, overrides: Partial<AgentSnapshot> = {}): AgentSnapshot {
@@ -211,6 +244,8 @@ function listedAgent(id: string, overrides: Partial<AgentSnapshot> = {}): AgentS
     background: false,
     archivedAt: null,
     activeTurn: null,
+    backgroundWorkCount: 0,
+    pendingPermissionsCount: 0,
     ...overrides,
   };
 }
@@ -272,6 +307,77 @@ async function flushAsyncWork(): Promise<void> {
   await delay(0);
   await delay(0);
 }
+
+test("production stuck timing defaults match the conservative thresholds", () => {
+  assert.equal(STUCK_SWEEP_INTERVAL_MS, 60_000);
+  assert.equal(STUCK_WITH_RUNNING_TOOL_MS, 300_000);
+  assert.equal(STUCK_AFTER_ASSISTANT_MS, 600_000);
+  assert.equal(CHILD_WAKEUP_GRACE_MS, 10_000);
+  assert.equal(MAX_WAKEUP_DEFERRALS, 2);
+});
+
+test("default stuck thresholds do not fire early and fire after stable observations", async (t) => {
+  await t.test("unresolved running tool waits for 5 minutes and two sweeps", async () => {
+    const { scheduler, reader, notifications, notifier } = createHarness();
+    const turnId = "turn-tool-threshold";
+    reader.agents = [
+      listedAgent("worker", {
+        status: "running",
+        updatedAt: isoAt(scheduler.now),
+        activeTurn: { turnId, startedAt: isoAt(scheduler.now) },
+      }),
+    ];
+    reader.timelines.set("worker", [
+      timelineEntry(turnId, "tool_call", undefined, {
+        timestamp: isoAt(scheduler.now),
+        status: "running",
+        callId: "call-1",
+      }),
+      timelineEntry(turnId, "assistant_message", "Waiting on the tool.", {
+        timestamp: isoAt(scheduler.now),
+      }),
+    ]);
+
+    notifier.onTurnBefore({ turnId: null, agent: hookAgent("worker") });
+    await scheduler.advance(180_000);
+    assert.equal(notifications.sent.length, 0);
+
+    await scheduler.advance(120_000);
+    assert.equal(notifications.sent.length, 0);
+    assert.equal(notifier.getTrackedStateSize().stuckObservations, 1);
+
+    await scheduler.advance(60_000);
+    assert.equal(notifications.sent.length, 1);
+    assert.equal(notifications.sent[0]?.key, `stuck:worker:${turnId}`);
+    notifier.cleanup();
+  });
+
+  await t.test("assistant-only idle waits for 10 minutes", async () => {
+    const { scheduler, reader, notifications, notifier } = createHarness();
+    const turnId = "turn-assistant-threshold";
+    reader.agents = [
+      listedAgent("worker", {
+        status: "running",
+        updatedAt: isoAt(scheduler.now),
+        activeTurn: { turnId, startedAt: isoAt(scheduler.now) },
+      }),
+    ];
+    reader.timelines.set("worker", [
+      timelineEntry(turnId, "assistant_message", "Waiting for the provider.", {
+        timestamp: isoAt(scheduler.now),
+      }),
+    ]);
+
+    notifier.onTurnBefore({ turnId: null, agent: hookAgent("worker") });
+    await scheduler.advance(180_000);
+    assert.equal(notifications.sent.length, 0);
+
+    await scheduler.advance(STUCK_AFTER_ASSISTANT_MS - 180_000);
+    assert.equal(notifications.sent.length, 1);
+    assert.equal(notifications.sent[0]?.key, `stuck:worker:${turnId}`);
+    notifier.cleanup();
+  });
+});
 
 test("normal top-level completion sends a notification after the turn debounce", async () => {
   const { scheduler, reader, notifications, notifier } = createHarness();
@@ -497,6 +603,9 @@ test("child completion followed by a parent synthesis turn sends exactly one fin
   reader.timeline = [timelineEntry("turn-2", "assistant_message", "Synthesis complete.")];
 
   await scheduler.advance(TURN_DEBOUNCE_MS);
+  assert.equal(notifications.sent.length, 0);
+
+  await scheduler.advance(CHILD_WAKEUP_GRACE_MS);
   assert.equal(notifications.sent.length, 1);
   assert.equal(notifications.sent[0]?.body, "Synthesis complete.");
   assert.equal(notifications.sent[0]?.key, "finish:parent:turn-2");
@@ -620,6 +729,95 @@ test("multiple children keep the parent suppressed until the final child finishe
   assert.equal(notifications.sent[0]?.body, "All subagents finished");
 });
 
+test("a child terminal during finish debounce defers until the parent wakeup cancels it", async () => {
+  const logs: string[] = [];
+  const { scheduler, reader, notifications, notifier } = createHarness({ logger: (line) => logs.push(line) });
+  reader.agents = [
+    listedAgent("parent", { title: "Parent" }),
+    childAgent("child", "parent", { status: "running" }),
+  ];
+
+  notifier.onTurnAfter({
+    agent: hookAgent("parent"),
+    turnId: "turn-1",
+    outcome: { kind: "completed" },
+  });
+  await scheduler.advance(2_000);
+
+  reader.agents = [
+    listedAgent("parent", { title: "Parent" }),
+    childAgent("child", "parent", { status: "idle", updatedAt: isoAt(scheduler.now) }),
+  ];
+  notifier.onTurnAfter({
+    agent: hookAgent("child", { parentAgentId: "parent" }),
+    turnId: "child-turn",
+    outcome: { kind: "completed" },
+  });
+
+  await scheduler.advance(2_000);
+  assert.equal(notifications.sent.length, 0);
+  assert.ok(
+    logs.includes(
+      "event=finish.deferred agentId=parent turnId=turn-1 reason=child-wakeup-grace delayMs=8000",
+    ),
+  );
+
+  notifier.onTurnBefore({ turnId: "turn-2", agent: hookAgent("parent") });
+  await scheduler.advance(CHILD_WAKEUP_GRACE_MS * 2);
+
+  assert.equal(notifications.sent.filter((notification) => notification.key.startsWith("finish:")).length, 0);
+  notifier.cleanup();
+});
+
+test("an absent parent wakeup sends finish after bounded child-wakeup deferrals", async () => {
+  const logs: string[] = [];
+  const { scheduler, reader, notifications, notifier } = createHarness({ logger: (line) => logs.push(line) });
+  reader.agents = [
+    listedAgent("parent", { title: "Parent" }),
+    childAgent("child-1", "parent", { status: "running" }),
+  ];
+  reader.timeline = [timelineEntry("turn-1", "assistant_message", "Finished without waking.")];
+
+  notifier.onTurnAfter({
+    agent: hookAgent("parent"),
+    turnId: "turn-1",
+    outcome: { kind: "completed" },
+  });
+  await scheduler.advance(2_000);
+
+  reader.agents = [
+    listedAgent("parent", { title: "Parent" }),
+    childAgent("child-1", "parent", { status: "idle", updatedAt: isoAt(scheduler.now) }),
+  ];
+  const childOneUpdatedAt = isoAt(scheduler.now);
+  notifier.onTurnAfter({
+    agent: hookAgent("child-1", { parentAgentId: "parent" }),
+    turnId: "child-1-turn",
+    outcome: { kind: "completed" },
+  });
+
+  await scheduler.advance(9_000);
+  reader.agents = [
+    listedAgent("parent", { title: "Parent" }),
+    childAgent("child-1", "parent", { status: "idle", updatedAt: childOneUpdatedAt }),
+    childAgent("child-2", "parent", { status: "idle", updatedAt: isoAt(scheduler.now) }),
+  ];
+  notifier.onTurnAfter({
+    agent: hookAgent("child-2", { parentAgentId: "parent" }),
+    turnId: "child-2-turn",
+    outcome: { kind: "completed" },
+  });
+
+  await scheduler.advance(CHILD_WAKEUP_GRACE_MS);
+  assert.equal(notifications.sent.length, 1);
+  assert.equal(notifications.sent[0]?.key, "finish:parent:turn-1");
+  assert.equal(
+    logs.filter((line) => line.startsWith("event=finish.deferred ")).length,
+    MAX_WAKEUP_DEFERRALS,
+  );
+  notifier.cleanup();
+});
+
 test("tool-only turns are suppressed", async () => {
   const { scheduler, reader, notifications, notifier } = createHarness();
   reader.agents = [listedAgent("parent")];
@@ -669,6 +867,55 @@ test("ineligible outcomes and agents never send finish notifications", async (t)
     await scheduler.advance(TURN_DEBOUNCE_MS * 2);
     assert.equal(notifications.sent.length, 0);
   });
+});
+
+test("background work and pending permissions on a child suppress the parent finish", async (t) => {
+  for (const field of ["backgroundWorkCount", "pendingPermissionsCount"] as const) {
+    await t.test(field, async () => {
+      const logs: string[] = [];
+      const { scheduler, reader, notifications, notifier } = createHarness({ logger: (line) => logs.push(line) });
+      reader.agents = [
+        listedAgent("parent", { title: "Parent" }),
+        childAgent("child", "parent", { [field]: 1 }),
+      ];
+
+      notifier.onTurnAfter({
+        agent: hookAgent("parent"),
+        turnId: "turn-1",
+        outcome: { kind: "completed" },
+      });
+      await scheduler.advance(TURN_DEBOUNCE_MS);
+
+      assert.equal(notifications.sent.length, 0);
+      assert.ok(
+        logs.includes(
+          "event=finish.suppressed agentId=parent turnId=turn-1 reason=active-descendants count=1 children=child",
+        ),
+      );
+      notifier.cleanup();
+    });
+  }
+});
+
+test("background work and pending permissions on the root make finish ineligible", async (t) => {
+  for (const field of ["backgroundWorkCount", "pendingPermissionsCount"] as const) {
+    await t.test(field, async () => {
+      const logs: string[] = [];
+      const { scheduler, reader, notifications, notifier } = createHarness({ logger: (line) => logs.push(line) });
+      reader.agents = [listedAgent("parent", { [field]: 1 })];
+
+      notifier.onTurnAfter({
+        agent: hookAgent("parent"),
+        turnId: "turn-1",
+        outcome: { kind: "completed" },
+      });
+      await scheduler.advance(TURN_DEBOUNCE_MS);
+
+      assert.equal(notifications.sent.length, 0);
+      assert.ok(logs.includes("event=finish.skipped agentId=parent turnId=turn-1 reason=ineligible"));
+      notifier.cleanup();
+    });
+  }
 });
 
 test("turn, close, and archive lifecycle events cancel pending timers", async (t) => {
@@ -857,18 +1104,18 @@ test("an in-flight stuck workspace title read is invalidated by turn.before", as
       workspaceId: "workspace-worker",
       title: "Worker",
       status: "running",
-      updatedAt: isoAt(scheduler.now - 70_000),
-      activeTurn: { turnId, startedAt: isoAt(scheduler.now - 120_000) },
+      updatedAt: isoAt(scheduler.now - 310_000),
+      activeTurn: { turnId, startedAt: isoAt(scheduler.now - 360_000) },
     }),
   ];
   reader.timelines.set("worker", [
     timelineEntry(turnId, "tool_call", undefined, {
-      timestamp: isoAt(scheduler.now - 90_000),
+      timestamp: isoAt(scheduler.now - 330_000),
       status: "running",
       callId: "call-1",
     }),
     timelineEntry(turnId, "assistant_message", "Waiting.", {
-      timestamp: isoAt(scheduler.now - 70_000),
+      timestamp: isoAt(scheduler.now - 310_000),
     }),
   ]);
 
@@ -1131,24 +1378,70 @@ test("background child completion triggers the parent fallback", async () => {
   assertNoTrackedState(notifier);
 });
 
+test("a child finish rechecks only its suppressed ancestor, not unrelated workspaces", async () => {
+  const { scheduler, reader, notifications, notifier } = createHarness();
+  reader.agents = [
+    listedAgent("parent-a", { title: "Workspace A" }),
+    childAgent("child-a", "parent-a", { status: "running" }),
+    listedAgent("parent-b", { title: "Workspace B" }),
+    childAgent("child-b", "parent-b", { status: "running" }),
+  ];
+
+  notifier.onTurnAfter({
+    agent: hookAgent("parent-a"),
+    turnId: "turn-a",
+    outcome: { kind: "completed" },
+  });
+  notifier.onTurnAfter({
+    agent: hookAgent("parent-b"),
+    turnId: "turn-b",
+    outcome: { kind: "completed" },
+  });
+  await scheduler.advance(TURN_DEBOUNCE_MS);
+  assert.equal(notifications.sent.length, 0);
+  await scheduler.advance(4_000);
+
+  const staleUpdatedAt = isoAt(scheduler.now - 20_000);
+  reader.agents = [
+    listedAgent("parent-a", { title: "Workspace A" }),
+    childAgent("child-a", "parent-a", { status: "idle", updatedAt: staleUpdatedAt }),
+    listedAgent("parent-b", { title: "Workspace B" }),
+    childAgent("child-b", "parent-b", { status: "idle", updatedAt: staleUpdatedAt }),
+  ];
+  notifier.onTurnAfter({
+    agent: hookAgent("child-a", { parentAgentId: "parent-a" }),
+    turnId: "child-a-turn",
+    outcome: { kind: "completed" },
+  });
+
+  await scheduler.advance(FALLBACK_DEBOUNCE_MS - 4_000);
+  assert.equal(notifications.sent.length, 1);
+  assert.equal(notifications.sent[0]?.key, "subagents-done:parent-b");
+
+  await scheduler.advance(4_000);
+  assert.equal(notifications.sent.length, 2);
+  assert.equal(notifications.sent[1]?.key, "subagents-done:parent-a");
+  notifier.cleanup();
+});
+
 test("closed and archived agents do not leak invalidation tokens", async () => {
   const { scheduler, reader, notifications, notifier } = createHarness();
   const stuckTurnId = "turn-stuck";
   reader.agents = [
     listedAgent("stuck-worker", {
       status: "running",
-      updatedAt: isoAt(scheduler.now - 70_000),
-      activeTurn: { turnId: stuckTurnId, startedAt: isoAt(scheduler.now - 120_000) },
+      updatedAt: isoAt(scheduler.now - 310_000),
+      activeTurn: { turnId: stuckTurnId, startedAt: isoAt(scheduler.now - 360_000) },
     }),
   ];
   reader.timelines.set("stuck-worker", [
     timelineEntry(stuckTurnId, "tool_call", undefined, {
-      timestamp: isoAt(scheduler.now - 90_000),
+      timestamp: isoAt(scheduler.now - 330_000),
       status: "running",
       callId: "call-1",
     }),
     timelineEntry(stuckTurnId, "assistant_message", "Waiting.", {
-      timestamp: isoAt(scheduler.now - 70_000),
+      timestamp: isoAt(scheduler.now - 310_000),
     }),
   ]);
   notifier.onTurnBefore({ turnId: null, agent: hookAgent("stuck-worker") });
@@ -1171,6 +1464,35 @@ test("closed and archived agents do not leak invalidation tokens", async () => {
 
   assertNoTrackedState(notifier);
   assert.equal(scheduler.size, 0);
+});
+
+test("child relationship and wakeup state stays bounded across 2,000 closed or archived agents", async () => {
+  const { scheduler, notifier } = createHarness();
+
+  for (let index = 0; index < 2_000; index += 1) {
+    const isRoot = index % 4 === 0;
+    const agent = isRoot
+      ? hookAgent(`root-${index}`)
+      : hookAgent(`child-${index}`, { parentAgentId: `parent-${index}` });
+    notifier.onTurnBefore({ turnId: null, agent });
+    notifier.onTurnAfter({
+      agent,
+      turnId: `turn-${index}`,
+      outcome: { kind: "completed" },
+    });
+    if (index % 2 === 0) {
+      notifier.onCloseAfter({ agent });
+    } else {
+      notifier.onArchiveAfter({ agent });
+    }
+  }
+
+  await scheduler.advance(CHILD_WAKEUP_GRACE_MS + 1);
+  assertNoTrackedState(notifier, true);
+  assert.equal(scheduler.size, 0);
+
+  notifier.cleanup();
+  assertNoTrackedState(notifier, true);
 });
 
 test("rate-limited and rejected sends retry to success", async (t) => {
@@ -1424,19 +1746,19 @@ test("stuck notifications use workspace titles and combine child context", async
         workspaceId: "workspace-worker",
         title: "Worker prompt",
         status: "running",
-        updatedAt: isoAt(scheduler.now - 70_000),
-        activeTurn: { turnId, startedAt: isoAt(scheduler.now - 120_000) },
+        updatedAt: isoAt(scheduler.now - 310_000),
+        activeTurn: { turnId, startedAt: isoAt(scheduler.now - 360_000) },
       }),
     ];
     reader.workspaceTitles.set("workspace-worker", "Workspace name");
     reader.timelines.set("worker", [
       timelineEntry(turnId, "tool_call", undefined, {
-        timestamp: isoAt(scheduler.now - 90_000),
+        timestamp: isoAt(scheduler.now - 330_000),
         status: "running",
         callId: "call-1",
       }),
       timelineEntry(turnId, "assistant_message", "Waiting.", {
-        timestamp: isoAt(scheduler.now - 70_000),
+        timestamp: isoAt(scheduler.now - 310_000),
       }),
     ]);
 
@@ -1454,19 +1776,19 @@ test("stuck notifications use workspace titles and combine child context", async
         workspaceId: "workspace-child",
         title: "Child prompt",
         status: "running",
-        updatedAt: isoAt(scheduler.now - 70_000),
-        activeTurn: { turnId, startedAt: isoAt(scheduler.now - 120_000) },
+        updatedAt: isoAt(scheduler.now - 310_000),
+        activeTurn: { turnId, startedAt: isoAt(scheduler.now - 360_000) },
       }),
     ];
     reader.workspaceTitles.set("workspace-child", "Workspace name");
     reader.timelines.set("child", [
       timelineEntry(turnId, "tool_call", undefined, {
-        timestamp: isoAt(scheduler.now - 90_000),
+        timestamp: isoAt(scheduler.now - 330_000),
         status: "running",
         callId: "call-1",
       }),
       timelineEntry(turnId, "assistant_message", "Waiting.", {
-        timestamp: isoAt(scheduler.now - 70_000),
+        timestamp: isoAt(scheduler.now - 310_000),
       }),
     ]);
 
@@ -1484,19 +1806,19 @@ test("stuck notifications use workspace titles and combine child context", async
         workspaceId: "workspace-child",
         title: "  WORKSPACE   NAME ",
         status: "running",
-        updatedAt: isoAt(scheduler.now - 70_000),
-        activeTurn: { turnId, startedAt: isoAt(scheduler.now - 120_000) },
+        updatedAt: isoAt(scheduler.now - 310_000),
+        activeTurn: { turnId, startedAt: isoAt(scheduler.now - 360_000) },
       }),
     ];
     reader.workspaceTitles.set("workspace-child", "Workspace name");
     reader.timelines.set("child", [
       timelineEntry(turnId, "tool_call", undefined, {
-        timestamp: isoAt(scheduler.now - 90_000),
+        timestamp: isoAt(scheduler.now - 330_000),
         status: "running",
         callId: "call-1",
       }),
       timelineEntry(turnId, "assistant_message", "Waiting.", {
-        timestamp: isoAt(scheduler.now - 70_000),
+        timestamp: isoAt(scheduler.now - 310_000),
       }),
     ]);
 
@@ -1514,19 +1836,19 @@ test("stuck notifications use workspace titles and combine child context", async
         workspaceId: "workspace-child",
         title: "Agent title that is too long",
         status: "running",
-        updatedAt: isoAt(scheduler.now - 70_000),
-        activeTurn: { turnId, startedAt: isoAt(scheduler.now - 120_000) },
+        updatedAt: isoAt(scheduler.now - 310_000),
+        activeTurn: { turnId, startedAt: isoAt(scheduler.now - 360_000) },
       }),
     ];
     reader.workspaceTitles.set("workspace-child", "Workspace");
     reader.timelines.set("child", [
       timelineEntry(turnId, "tool_call", undefined, {
-        timestamp: isoAt(scheduler.now - 90_000),
+        timestamp: isoAt(scheduler.now - 330_000),
         status: "running",
         callId: "call-1",
       }),
       timelineEntry(turnId, "assistant_message", "Waiting.", {
-        timestamp: isoAt(scheduler.now - 70_000),
+        timestamp: isoAt(scheduler.now - 310_000),
       }),
     ]);
 
@@ -1566,18 +1888,18 @@ test("stuck-running with an unresolved running tool sends one still-running noti
     listedAgent("port-forward", {
       title: "Port forward",
       status: "running",
-      updatedAt: isoAt(scheduler.now - 70_000),
-      activeTurn: { turnId, startedAt: isoAt(scheduler.now - 120_000) },
+      updatedAt: isoAt(scheduler.now - 310_000),
+      activeTurn: { turnId, startedAt: isoAt(scheduler.now - 360_000) },
     }),
   ];
   reader.timelines.set("port-forward", [
     timelineEntry(turnId, "tool_call", undefined, {
-      timestamp: isoAt(scheduler.now - 90_000),
+      timestamp: isoAt(scheduler.now - 330_000),
       status: "running",
       callId: "call-1",
     }),
     timelineEntry(turnId, "assistant_message", "Port forwarding is ready.", {
-      timestamp: isoAt(scheduler.now - 70_000),
+      timestamp: isoAt(scheduler.now - 310_000),
     }),
   ]);
 
@@ -1607,39 +1929,87 @@ test("stuck-running with an unresolved running tool sends one still-running noti
   assertNoTrackedState(notifier);
 });
 
-test("a late terminal tool call with a missing turn id resolves the running call and uses the assistant threshold", async () => {
+test("a trailing tool call with a missing turn id never triggers stuck", async () => {
   const { scheduler, reader, notifications, notifier } = createHarness();
   const turnId = "turn-stuck";
   reader.agents = [
     listedAgent("worker", {
       status: "running",
-      updatedAt: isoAt(scheduler.now - 70_000),
-      activeTurn: { turnId, startedAt: isoAt(scheduler.now - 120_000) },
+      updatedAt: isoAt(scheduler.now - 310_000),
+      activeTurn: { turnId, startedAt: isoAt(scheduler.now - 360_000) },
     }),
   ];
   reader.timelines.set("worker", [
-    timelineEntry(turnId, "tool_call", undefined, {
-      timestamp: isoAt(scheduler.now - 120_000),
-      status: "running",
-      callId: "call-1",
-    }),
     timelineEntry(turnId, "assistant_message", "The command was launched.", {
-      timestamp: isoAt(scheduler.now - 70_000),
+      timestamp: isoAt(scheduler.now - 600_000),
     }),
     timelineEntry(null, "tool_call", undefined, {
       timestamp: isoAt(scheduler.now - 10_000),
-      status: "failed",
+      status: "running",
       callId: "call-1",
     }),
   ]);
 
   notifier.onTurnBefore({ turnId: null, agent: hookAgent("worker") });
-  await scheduler.advance(STUCK_SWEEP_INTERVAL_MS * 3);
+  await scheduler.advance(12 * 60_000);
   assert.equal(notifications.sent.length, 0);
+  assert.ok(reader.timelineReads > 0);
+  assert.equal(notifier.getTrackedStateSize().stuckObservations, 0);
+});
 
-  await scheduler.advance(STUCK_SWEEP_INTERVAL_MS);
-  assert.equal(notifications.sent.length, 1);
-  assert.equal(notifications.sent[0]?.body, "[Still running] The command was launched.");
+test("trailing reasoning with a missing turn id never triggers stuck", async () => {
+  const { scheduler, reader, notifications, notifier } = createHarness();
+  const turnId = "turn-reasoning";
+  reader.agents = [
+    listedAgent("worker", {
+      status: "running",
+      updatedAt: isoAt(scheduler.now - 310_000),
+      activeTurn: { turnId, startedAt: isoAt(scheduler.now - 360_000) },
+    }),
+  ];
+  reader.timelines.set("worker", [
+    timelineEntry(turnId, "assistant_message", "I will inspect this.", {
+      timestamp: isoAt(scheduler.now - 600_000),
+    }),
+    timelineEntry(null, "reasoning", "Checking the repository structure.", {
+      timestamp: isoAt(scheduler.now - 10_000),
+    }),
+  ]);
+
+  notifier.onTurnBefore({ turnId: null, agent: hookAgent("worker") });
+  await scheduler.advance(12 * 60_000);
+  assert.equal(notifications.sent.length, 0);
+  assert.ok(reader.timelineReads > 0);
+  assert.equal(notifier.getTrackedStateSize().stuckObservations, 0);
+});
+
+test("background work and pending permissions suppress stuck detection", async (t) => {
+  for (const field of ["backgroundWorkCount", "pendingPermissionsCount"] as const) {
+    await t.test(field, async () => {
+      const { scheduler, reader, notifications, notifier } = createHarness();
+      const turnId = "turn-active-work";
+      reader.agents = [
+        listedAgent("worker", {
+          status: "running",
+          updatedAt: isoAt(scheduler.now - 310_000),
+          activeTurn: { turnId, startedAt: isoAt(scheduler.now - 360_000) },
+          [field]: 1,
+        }),
+      ];
+      reader.timelines.set("worker", [
+        timelineEntry(turnId, "assistant_message", "Waiting on an external process.", {
+          timestamp: isoAt(scheduler.now - 310_000),
+        }),
+      ]);
+
+      notifier.onTurnBefore({ turnId: null, agent: hookAgent("worker") });
+      await scheduler.advance(12 * 60_000);
+
+      assert.equal(notifications.sent.length, 0);
+      assert.equal(notifier.getTrackedStateSize().stuckObservations, 0);
+      notifier.cleanup();
+    });
+  }
 });
 
 test("a foreground tool call as the latest turn item never triggers stuck running", async () => {
@@ -1648,16 +2018,16 @@ test("a foreground tool call as the latest turn item never triggers stuck runnin
   reader.agents = [
     listedAgent("worker", {
       status: "running",
-      updatedAt: isoAt(scheduler.now - 120_000),
-      activeTurn: { turnId, startedAt: isoAt(scheduler.now - 120_000) },
+      updatedAt: isoAt(scheduler.now - 360_000),
+      activeTurn: { turnId, startedAt: isoAt(scheduler.now - 360_000) },
     }),
   ];
   reader.timelines.set("worker", [
     timelineEntry(turnId, "assistant_message", "Starting the command.", {
-      timestamp: isoAt(scheduler.now - 120_000),
+      timestamp: isoAt(scheduler.now - 360_000),
     }),
     timelineEntry(turnId, "tool_call", undefined, {
-      timestamp: isoAt(scheduler.now - 60_000),
+      timestamp: isoAt(scheduler.now - 330_000),
       status: "running",
       callId: "call-1",
     }),
@@ -1676,16 +2046,16 @@ test("reasoning as the latest turn item never triggers stuck running", async () 
   reader.agents = [
     listedAgent("worker", {
       status: "running",
-      updatedAt: isoAt(scheduler.now - 120_000),
-      activeTurn: { turnId, startedAt: isoAt(scheduler.now - 120_000) },
+      updatedAt: isoAt(scheduler.now - 360_000),
+      activeTurn: { turnId, startedAt: isoAt(scheduler.now - 360_000) },
     }),
   ];
   reader.timelines.set("worker", [
     timelineEntry(turnId, "assistant_message", "I will inspect this.", {
-      timestamp: isoAt(scheduler.now - 120_000),
+      timestamp: isoAt(scheduler.now - 360_000),
     }),
     timelineEntry(turnId, "reasoning", "Checking the repository structure.", {
-      timestamp: isoAt(scheduler.now - 60_000),
+      timestamp: isoAt(scheduler.now - 330_000),
     }),
   ]);
 
@@ -1699,7 +2069,7 @@ test("reasoning as the latest turn item never triggers stuck running", async () 
 test("a slowly growing assistant message never triggers stuck running", async () => {
   const { scheduler, reader, notifications, notifier } = createHarness();
   const turnId = "turn-streaming";
-  const timestamp = isoAt(scheduler.now - 120_000);
+  const timestamp = isoAt(scheduler.now - 360_000);
   reader.agents = [
     listedAgent("worker", {
       status: "running",
@@ -1726,23 +2096,23 @@ test("a completed tool call uses the longer assistant idle threshold", async () 
   reader.agents = [
     listedAgent("worker", {
       status: "running",
-      updatedAt: isoAt(scheduler.now - 100_000),
-      activeTurn: { turnId, startedAt: isoAt(scheduler.now - 120_000) },
+      updatedAt: isoAt(scheduler.now - 610_000),
+      activeTurn: { turnId, startedAt: isoAt(scheduler.now - 360_000) },
     }),
   ];
   reader.timelines.set("worker", [
     timelineEntry(turnId, "tool_call", undefined, {
-      timestamp: isoAt(scheduler.now - 110_000),
+      timestamp: isoAt(scheduler.now - 630_000),
       status: "completed",
       callId: "call-1",
     }),
     timelineEntry(turnId, "assistant_message", "The command is running in the background.", {
-      timestamp: isoAt(scheduler.now - 100_000),
+      timestamp: isoAt(scheduler.now - 610_000),
     }),
   ]);
 
   notifier.onTurnBefore({ turnId: null, agent: hookAgent("worker") });
-  await scheduler.advance(STUCK_SWEEP_INTERVAL_MS * 2);
+  await scheduler.advance(STUCK_SWEEP_INTERVAL_MS);
   assert.equal(notifications.sent.length, 0);
 
   await scheduler.advance(STUCK_SWEEP_INTERVAL_MS);
@@ -1758,18 +2128,18 @@ test("a stuck child notifies directly without triggering an all-subagents-finish
     childAgent("child", "parent", {
       title: "Child",
       status: "running",
-      updatedAt: isoAt(scheduler.now - 70_000),
-      activeTurn: { turnId, startedAt: isoAt(scheduler.now - 120_000) },
+      updatedAt: isoAt(scheduler.now - 310_000),
+      activeTurn: { turnId, startedAt: isoAt(scheduler.now - 360_000) },
     }),
   ];
   reader.timelines.set("child", [
     timelineEntry(turnId, "tool_call", undefined, {
-      timestamp: isoAt(scheduler.now - 90_000),
+      timestamp: isoAt(scheduler.now - 330_000),
       status: "running",
       callId: "call-1",
     }),
     timelineEntry(turnId, "assistant_message", "Child is waiting on a process.", {
-      timestamp: isoAt(scheduler.now - 70_000),
+      timestamp: isoAt(scheduler.now - 310_000),
     }),
   ]);
 
@@ -1782,8 +2152,7 @@ test("a stuck child notifies directly without triggering an all-subagents-finish
   await scheduler.advance(TURN_DEBOUNCE_MS + FALLBACK_DEBOUNCE_MS);
   assert.equal(notifications.sent.length, 0);
 
-  await scheduler.advance(16_000);
-  await scheduler.advance(STUCK_SWEEP_INTERVAL_MS);
+  await scheduler.advance(STUCK_SWEEP_INTERVAL_MS * 2);
   assert.equal(notifications.sent.length, 1);
   assert.deepEqual(notifications.sent[0]?.open, { type: "agent", agentId: "child" });
   assert.equal(notifications.sent[0]?.key, `stuck:child:${turnId}`);
@@ -1799,24 +2168,24 @@ test("a stuck top-level agent waits for genuinely active descendants", async () 
     listedAgent("parent", {
       title: "Parent",
       status: "running",
-      updatedAt: isoAt(scheduler.now - 70_000),
-      activeTurn: { turnId, startedAt: isoAt(scheduler.now - 120_000) },
+      updatedAt: isoAt(scheduler.now - 310_000),
+      activeTurn: { turnId, startedAt: isoAt(scheduler.now - 360_000) },
     }),
     childAgent("child", "parent", {
       title: "Child",
       status: "running",
-      updatedAt: isoAt(scheduler.now - 70_000),
-      activeTurn: { turnId: "child-turn", startedAt: isoAt(scheduler.now - 120_000) },
+      updatedAt: isoAt(scheduler.now - 310_000),
+      activeTurn: { turnId: "child-turn", startedAt: isoAt(scheduler.now - 360_000) },
     }),
   ];
   reader.timelines.set("parent", [
     timelineEntry(turnId, "assistant_message", "Parent is waiting for the child.", {
-      timestamp: isoAt(scheduler.now - 70_000),
+      timestamp: isoAt(scheduler.now - 310_000),
     }),
   ]);
   reader.timelines.set("child", [
     timelineEntry("child-turn", "tool_call", undefined, {
-      timestamp: isoAt(scheduler.now - 60_000),
+      timestamp: isoAt(scheduler.now - 330_000),
       status: "running",
       callId: "child-call",
     }),
@@ -1833,7 +2202,7 @@ test("a stuck top-level agent waits for genuinely active descendants", async () 
     turnId: "child-turn",
     outcome: { kind: "completed" },
   });
-  await scheduler.advance(STUCK_SWEEP_INTERVAL_MS * 2);
+  await scheduler.advance(STUCK_SWEEP_INTERVAL_MS * 4);
   assert.equal(notifications.sent.length, 1);
   assert.deepEqual(notifications.sent[0]?.open, { type: "agent", agentId: "parent" });
 });
@@ -1924,18 +2293,18 @@ test("stuck notification retries rate limits and rejected sends", async (t) => {
       reader.agents = [
         listedAgent("worker", {
           status: "running",
-          updatedAt: isoAt(scheduler.now - 70_000),
-          activeTurn: { turnId, startedAt: isoAt(scheduler.now - 120_000) },
+          updatedAt: isoAt(scheduler.now - 310_000),
+          activeTurn: { turnId, startedAt: isoAt(scheduler.now - 360_000) },
         }),
       ];
       reader.timelines.set("worker", [
         timelineEntry(turnId, "tool_call", undefined, {
-          timestamp: isoAt(scheduler.now - 90_000),
+          timestamp: isoAt(scheduler.now - 330_000),
           status: "running",
           callId: "call-1",
         }),
         timelineEntry(turnId, "assistant_message", "Waiting on the shell.", {
-          timestamp: isoAt(scheduler.now - 70_000),
+          timestamp: isoAt(scheduler.now - 310_000),
         }),
       ]);
       notifications.sendResults.push(failure(), { status: "sent", notificationId: "retry-sent" });
@@ -1972,18 +2341,18 @@ test("stuck notification retries are canceled by turn.after, close.after, archiv
       reader.agents = [
         listedAgent("worker", {
           status: "running",
-          updatedAt: isoAt(scheduler.now - 70_000),
-          activeTurn: { turnId, startedAt: isoAt(scheduler.now - 120_000) },
+          updatedAt: isoAt(scheduler.now - 310_000),
+          activeTurn: { turnId, startedAt: isoAt(scheduler.now - 360_000) },
         }),
       ];
       reader.timelines.set("worker", [
         timelineEntry(turnId, "tool_call", undefined, {
-          timestamp: isoAt(scheduler.now - 90_000),
+          timestamp: isoAt(scheduler.now - 330_000),
           status: "running",
           callId: "call-1",
         }),
         timelineEntry(turnId, "assistant_message", "Waiting on the shell.", {
-          timestamp: isoAt(scheduler.now - 70_000),
+          timestamp: isoAt(scheduler.now - 310_000),
         }),
       ]);
       notifications.sendResults.push({ status: "rate_limited" }, { status: "sent", notificationId: "should-not-send" });
@@ -2012,18 +2381,18 @@ test("stuck logs contain metadata but never assistant message content", async ()
   reader.agents = [
     listedAgent("worker", {
       status: "running",
-      updatedAt: isoAt(scheduler.now - 70_000),
-      activeTurn: { turnId, startedAt: isoAt(scheduler.now - 120_000) },
+      updatedAt: isoAt(scheduler.now - 310_000),
+      activeTurn: { turnId, startedAt: isoAt(scheduler.now - 360_000) },
     }),
   ];
   reader.timelines.set("worker", [
     timelineEntry(turnId, "tool_call", undefined, {
-      timestamp: isoAt(scheduler.now - 90_000),
+      timestamp: isoAt(scheduler.now - 330_000),
       status: "running",
       callId: "call-1",
     }),
     timelineEntry(turnId, "assistant_message", body, {
-      timestamp: isoAt(scheduler.now - 70_000),
+      timestamp: isoAt(scheduler.now - 310_000),
     }),
   ]);
 
@@ -2041,18 +2410,18 @@ test("an in-flight stuck send suppresses the deferred finish when it resolves se
   reader.agents = [
     listedAgent("worker", {
       status: "running",
-      updatedAt: isoAt(scheduler.now - 70_000),
-      activeTurn: { turnId, startedAt: isoAt(scheduler.now - 120_000) },
+      updatedAt: isoAt(scheduler.now - 310_000),
+      activeTurn: { turnId, startedAt: isoAt(scheduler.now - 360_000) },
     }),
   ];
   reader.timelines.set("worker", [
     timelineEntry(turnId, "tool_call", undefined, {
-      timestamp: isoAt(scheduler.now - 90_000),
+      timestamp: isoAt(scheduler.now - 330_000),
       status: "running",
       callId: "call-1",
     }),
     timelineEntry(turnId, "assistant_message", "Waiting on the shell.", {
-      timestamp: isoAt(scheduler.now - 70_000),
+      timestamp: isoAt(scheduler.now - 310_000),
     }),
   ]);
   const sendGate = createDeferred<NotificationSendResult>();
@@ -2086,18 +2455,18 @@ test("an in-flight stuck send falls through to one finish notification after rat
   reader.agents = [
     listedAgent("worker", {
       status: "running",
-      updatedAt: isoAt(scheduler.now - 70_000),
-      activeTurn: { turnId, startedAt: isoAt(scheduler.now - 120_000) },
+      updatedAt: isoAt(scheduler.now - 310_000),
+      activeTurn: { turnId, startedAt: isoAt(scheduler.now - 360_000) },
     }),
   ];
   reader.timelines.set("worker", [
     timelineEntry(turnId, "tool_call", undefined, {
-      timestamp: isoAt(scheduler.now - 90_000),
+      timestamp: isoAt(scheduler.now - 330_000),
       status: "running",
       callId: "call-1",
     }),
     timelineEntry(turnId, "assistant_message", "Waiting on the shell.", {
-      timestamp: isoAt(scheduler.now - 70_000),
+      timestamp: isoAt(scheduler.now - 310_000),
     }),
   ]);
   const sendGate = createDeferred<NotificationSendResult>();
@@ -2139,8 +2508,8 @@ test("stale sweep snapshots do not re-add agents invalidated by close, archive, 
       const { scheduler, reader, notifications, notifier } = createHarness();
       const staleAgent = listedAgent("worker", {
         status: "running",
-        updatedAt: isoAt(scheduler.now - 70_000),
-        activeTurn: { turnId: "turn-stuck", startedAt: isoAt(scheduler.now - 120_000) },
+        updatedAt: isoAt(scheduler.now - 310_000),
+        activeTurn: { turnId: "turn-stuck", startedAt: isoAt(scheduler.now - 360_000) },
       });
       reader.agents = [staleAgent];
 
@@ -2230,23 +2599,23 @@ test("same-turn completion during an in-flight stuck send never retries after th
         testCase.parentAgentId === null
           ? listedAgent("worker", {
               status: "running",
-              updatedAt: isoAt(scheduler.now - 70_000),
-              activeTurn: { turnId, startedAt: isoAt(scheduler.now - 120_000) },
+              updatedAt: isoAt(scheduler.now - 310_000),
+              activeTurn: { turnId, startedAt: isoAt(scheduler.now - 360_000) },
             })
           : childAgent("worker", testCase.parentAgentId, {
               status: "running",
-              updatedAt: isoAt(scheduler.now - 70_000),
-              activeTurn: { turnId, startedAt: isoAt(scheduler.now - 120_000) },
+              updatedAt: isoAt(scheduler.now - 310_000),
+              activeTurn: { turnId, startedAt: isoAt(scheduler.now - 360_000) },
             });
       reader.agents = [snapshot];
       reader.timelines.set("worker", [
         timelineEntry(turnId, "tool_call", undefined, {
-          timestamp: isoAt(scheduler.now - 90_000),
+          timestamp: isoAt(scheduler.now - 330_000),
           status: "running",
           callId: "call-1",
         }),
         timelineEntry(turnId, "assistant_message", "Waiting on the shell.", {
-          timestamp: isoAt(scheduler.now - 70_000),
+          timestamp: isoAt(scheduler.now - 310_000),
         }),
       ]);
       const sendGate = createDeferred<NotificationSendResult>();
@@ -2301,8 +2670,8 @@ test("stale sweep snapshots never re-add agents closed, archived, or finished be
       const { scheduler, reader, notifications, notifier } = createHarness();
       const staleAgent = listedAgent("stale", {
         status: "running",
-        updatedAt: isoAt(scheduler.now - 70_000),
-        activeTurn: { turnId: "stale-turn", startedAt: isoAt(scheduler.now - 120_000) },
+        updatedAt: isoAt(scheduler.now - 310_000),
+        activeTurn: { turnId: "stale-turn", startedAt: isoAt(scheduler.now - 360_000) },
       });
       const survivor = listedAgent("survivor", {
         status: "running",
@@ -2312,12 +2681,12 @@ test("stale sweep snapshots never re-add agents closed, archived, or finished be
       reader.agents = [staleAgent, survivor];
       reader.timelines.set("stale", [
         timelineEntry("stale-turn", "tool_call", undefined, {
-          timestamp: isoAt(scheduler.now - 90_000),
+          timestamp: isoAt(scheduler.now - 330_000),
           status: "running",
           callId: "stale-call",
         }),
         timelineEntry("stale-turn", "assistant_message", "Stale output.", {
-          timestamp: isoAt(scheduler.now - 70_000),
+          timestamp: isoAt(scheduler.now - 310_000),
         }),
       ]);
       reader.timelines.set("survivor", [
@@ -2354,12 +2723,12 @@ test("a stale sweep snapshot for an older turn does not notify after a new turn 
   reader.agents = [snapshot];
   reader.timelines.set("worker", [
     timelineEntry("turn-1", "tool_call", undefined, {
-      timestamp: isoAt(scheduler.now - 120_000),
+      timestamp: isoAt(scheduler.now - 360_000),
       status: "running",
       callId: "call-1",
     }),
     timelineEntry("turn-1", "assistant_message", "Old turn output.", {
-      timestamp: isoAt(scheduler.now - 90_000),
+      timestamp: isoAt(scheduler.now - 330_000),
     }),
   ]);
 
@@ -2509,8 +2878,8 @@ test("timeline reader errors and null responses are logged for finish and stuck 
     reader.agents = [
       listedAgent("worker", {
         status: "running",
-        updatedAt: isoAt(scheduler.now - 70_000),
-        activeTurn: { turnId, startedAt: isoAt(scheduler.now - 120_000) },
+        updatedAt: isoAt(scheduler.now - 310_000),
+        activeTurn: { turnId, startedAt: isoAt(scheduler.now - 360_000) },
       }),
     ];
     reader.timelineError = Object.assign(new Error("private stuck timeline"), { name: "StuckReaderFailure" });
@@ -2532,8 +2901,8 @@ test("timeline reader errors and null responses are logged for finish and stuck 
     reader.agents = [
       listedAgent("worker", {
         status: "running",
-        updatedAt: isoAt(scheduler.now - 70_000),
-        activeTurn: { turnId, startedAt: isoAt(scheduler.now - 120_000) },
+        updatedAt: isoAt(scheduler.now - 310_000),
+        activeTurn: { turnId, startedAt: isoAt(scheduler.now - 360_000) },
       }),
     ];
     reader.timelines.set("worker", null);
@@ -2552,18 +2921,18 @@ test("notification send logs include turn ids for finish and stuck decisions", a
   reader.agents = [
     listedAgent("worker", {
       status: "running",
-      updatedAt: isoAt(scheduler.now - 70_000),
-      activeTurn: { turnId, startedAt: isoAt(scheduler.now - 120_000) },
+      updatedAt: isoAt(scheduler.now - 310_000),
+      activeTurn: { turnId, startedAt: isoAt(scheduler.now - 360_000) },
     }),
   ];
   reader.timelines.set("worker", [
     timelineEntry(turnId, "tool_call", undefined, {
-      timestamp: isoAt(scheduler.now - 90_000),
+      timestamp: isoAt(scheduler.now - 330_000),
       status: "running",
       callId: "call-1",
     }),
     timelineEntry(turnId, "assistant_message", "Waiting on the shell.", {
-      timestamp: isoAt(scheduler.now - 70_000),
+      timestamp: isoAt(scheduler.now - 310_000),
     }),
   ]);
 
@@ -2609,8 +2978,8 @@ test("stuck suppression is logged once per turn transition and leaves no tracked
     reader.agents = [
       listedAgent("parent", {
         status: "running",
-        updatedAt: isoAt(scheduler.now - 70_000),
-        activeTurn: { turnId: "turn-1", startedAt: isoAt(scheduler.now - 120_000) },
+        updatedAt: isoAt(scheduler.now - 310_000),
+        activeTurn: { turnId: "turn-1", startedAt: isoAt(scheduler.now - 360_000) },
       }),
       child,
     ];
@@ -2625,8 +2994,8 @@ test("stuck suppression is logged once per turn transition and leaves no tracked
 
     reader.agents[0] = listedAgent("parent", {
       status: "running",
-      updatedAt: isoAt(scheduler.now - 70_000),
-      activeTurn: { turnId: "turn-2", startedAt: isoAt(scheduler.now - 120_000) },
+      updatedAt: isoAt(scheduler.now - 310_000),
+      activeTurn: { turnId: "turn-2", startedAt: isoAt(scheduler.now - 360_000) },
     });
     notifier.onTurnBefore({ turnId: "turn-2", agent: hookAgent("parent") });
     await scheduler.advance(STUCK_SWEEP_INTERVAL_MS * 2);
@@ -2646,8 +3015,8 @@ test("stuck suppression is logged once per turn transition and leaves no tracked
     reader.agents = [
       listedAgent("parent", {
         status: "running",
-        updatedAt: isoAt(scheduler.now - 70_000),
-        activeTurn: { turnId: "turn-1", startedAt: isoAt(scheduler.now - 120_000) },
+        updatedAt: isoAt(scheduler.now - 310_000),
+        activeTurn: { turnId: "turn-1", startedAt: isoAt(scheduler.now - 360_000) },
       }),
       childAgent("child", "parent", { status: "running" }),
     ];
@@ -2660,7 +3029,7 @@ test("stuck suppression is logged once per turn transition and leaves no tracked
       listedAgent("parent", {
         status: "running",
         updatedAt: isoAt(scheduler.now),
-        activeTurn: { turnId: "turn-1", startedAt: isoAt(scheduler.now - 120_000) },
+        activeTurn: { turnId: "turn-1", startedAt: isoAt(scheduler.now - 360_000) },
       }),
       childAgent("child", "parent", { status: "idle" }),
     ];
@@ -2676,8 +3045,8 @@ test("stuck suppression is logged once per turn transition and leaves no tracked
       reader.agents = [
         listedAgent("parent", {
           status: "running",
-          updatedAt: isoAt(scheduler.now - 70_000),
-          activeTurn: { turnId: "turn-1", startedAt: isoAt(scheduler.now - 120_000) },
+          updatedAt: isoAt(scheduler.now - 310_000),
+          activeTurn: { turnId: "turn-1", startedAt: isoAt(scheduler.now - 360_000) },
         }),
         childAgent("child", "parent", { status: "running" }),
       ];

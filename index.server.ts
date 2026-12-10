@@ -29,6 +29,8 @@ export default function contribute(server: PluginServerContext) {
           status: agent.status,
           updatedAt: agent.updatedAt ?? null,
           activeTurn: agent.activeTurn ?? null,
+          backgroundWorkCount: agent.backgroundWork?.count ?? 0,
+          pendingPermissionsCount: Array.isArray(agent.pendingPermissions) ? agent.pendingPermissions.length : 0,
         })),
         nextCursor: result.pageInfo.nextCursor,
       };

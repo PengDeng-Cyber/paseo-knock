@@ -3,9 +3,11 @@ import type { PluginNotificationSendResult } from "@getpaseo/plugin/server";
 export const TURN_DEBOUNCE_MS = 4_000;
 export const FALLBACK_DEBOUNCE_MS = 10_000;
 export const FALLBACK_RETRY_DELAYS_MS = [1_000, 2_000, 4_000] as const;
-export const STUCK_SWEEP_INTERVAL_MS = 30_000;
-export const STUCK_WITH_RUNNING_TOOL_MS = 60_000;
-export const STUCK_AFTER_ASSISTANT_MS = 180_000;
+export const STUCK_SWEEP_INTERVAL_MS = 60_000;
+export const STUCK_WITH_RUNNING_TOOL_MS = 300_000;
+export const STUCK_AFTER_ASSISTANT_MS = 600_000;
+export const CHILD_WAKEUP_GRACE_MS = 10_000;
+export const MAX_WAKEUP_DEFERRALS = 2;
 export const MAX_TITLE_LENGTH = 160;
 export const MAX_BODY_LENGTH = 240;
 export const PARENT_AGENT_ID_LABEL = "paseo.parent-agent-id";
@@ -28,6 +30,8 @@ export interface AgentSnapshot {
   readonly status: AgentStatus;
   readonly updatedAt?: string | null;
   readonly activeTurn?: { readonly turnId: string; readonly startedAt: string | null } | null;
+  readonly backgroundWorkCount?: number;
+  readonly pendingPermissionsCount?: number;
 }
 
 export interface HookAgent {
@@ -87,6 +91,7 @@ export interface SmartNotifierOptions {
   readonly stuckSweepIntervalMs?: number;
   readonly stuckWithRunningToolMs?: number;
   readonly stuckAfterAssistantMs?: number;
+  readonly childWakeupGraceMs?: number;
   readonly maxTitleLength?: number;
   readonly maxBodyLength?: number;
   readonly parentAgentIdLabel?: string;
@@ -104,6 +109,9 @@ export interface TrackedStateSize {
   readonly stuckObservations: number;
   readonly inFlightStuckSends: number;
   readonly invalidatedDuringSweep: number;
+  readonly knownParents: number;
+  readonly knownTopLevelAgents: number;
+  readonly recentChildTerminalAt: number;
   readonly stuckSweepActive: boolean;
 }
 
@@ -138,11 +146,18 @@ interface InFlightStuckSend {
   deferredFinish?: { readonly turnId: string | null };
 }
 
+interface AncestorWalk {
+  readonly matchingSuppressed: string[];
+  readonly reachedUnknown: boolean;
+  readonly reachedTopLevel: boolean;
+}
+
 type SnapshotResult =
   | { readonly kind: "error" }
   | { readonly kind: "missing" }
   | { readonly kind: "ineligible" }
   | { readonly kind: "active"; readonly root: AgentSnapshot; readonly activeIds: readonly string[] }
+  | { readonly kind: "settling"; readonly root: AgentSnapshot; readonly remainingMs: number }
   | { readonly kind: "clear"; readonly root: AgentSnapshot };
 
 const systemScheduler: TimerScheduler = {
@@ -160,6 +175,7 @@ export function createSmartNotifier(options: SmartNotifierOptions): SmartNotifie
   const stuckSweepIntervalMs = options.stuckSweepIntervalMs ?? STUCK_SWEEP_INTERVAL_MS;
   const stuckWithRunningToolMs = options.stuckWithRunningToolMs ?? STUCK_WITH_RUNNING_TOOL_MS;
   const stuckAfterAssistantMs = options.stuckAfterAssistantMs ?? STUCK_AFTER_ASSISTANT_MS;
+  const childWakeupGraceMs = options.childWakeupGraceMs ?? CHILD_WAKEUP_GRACE_MS;
   const maxTitleLength = options.maxTitleLength ?? MAX_TITLE_LENGTH;
   const maxBodyLength = options.maxBodyLength ?? MAX_BODY_LENGTH;
   const parentAgentIdLabel = options.parentAgentIdLabel ?? PARENT_AGENT_ID_LABEL;
@@ -175,11 +191,71 @@ export function createSmartNotifier(options: SmartNotifierOptions): SmartNotifie
   const stuckObservations = new Map<string, StuckObservation>();
   const inFlightStuckSends = new Map<string, InFlightStuckSend>();
   const invalidatedDuringSweep = new Set<string>();
+  const knownParents = new Map<string, string>();
+  const knownTopLevelAgents = new Set<string>();
+  const recentChildTerminalAt = new Map<string, number>();
   let nextToken = 0;
   let disposed = false;
   let sweepEpoch = 0;
   let sweepInFlight = false;
   let stuckSweepTimer: unknown | null = null;
+
+  function pruneRecentChildTerminals(): void {
+    const cutoff = now() - childWakeupGraceMs;
+    for (const [childId, timestamp] of recentChildTerminalAt) {
+      if (timestamp < cutoff) recentChildTerminalAt.delete(childId);
+    }
+  }
+
+  function rememberHookAgent(agent: HookAgent): void {
+    if (agent.parentAgentId === null) {
+      knownParents.delete(agent.id);
+      knownTopLevelAgents.add(agent.id);
+      return;
+    }
+    knownTopLevelAgents.delete(agent.id);
+    knownParents.set(agent.id, agent.parentAgentId);
+  }
+
+  function forgetHookAgent(agent: HookAgent): void {
+    knownParents.delete(agent.id);
+    knownTopLevelAgents.delete(agent.id);
+  }
+
+  function recordChildTerminal(agent: HookAgent): void {
+    if (agent.parentAgentId === null) return;
+    pruneRecentChildTerminals();
+    recentChildTerminalAt.set(agent.id, now());
+  }
+
+  function walkAncestors(agent: HookAgent): AncestorWalk {
+    const matchingSuppressed: string[] = [];
+    const visited = new Set<string>();
+    let current: string | undefined = agent.parentAgentId ?? undefined;
+    let reachedTopLevel = false;
+    let reachedUnknown = false;
+
+    while (current !== undefined) {
+      if (visited.has(current)) {
+        reachedUnknown = true;
+        break;
+      }
+      visited.add(current);
+      if (suppressedParents.has(current)) matchingSuppressed.push(current);
+      if (knownTopLevelAgents.has(current)) {
+        reachedTopLevel = true;
+        break;
+      }
+      const parentId = knownParents.get(current);
+      if (parentId === undefined) {
+        reachedUnknown = true;
+        break;
+      }
+      current = parentId;
+    }
+
+    return { matchingSuppressed, reachedUnknown, reachedTopLevel };
+  }
 
   function beginCycle(rootId: string): number {
     const token = ++nextToken;
@@ -239,12 +315,22 @@ export function createSmartNotifier(options: SmartNotifierOptions): SmartNotifie
     scheduleFallbackTimer(rootId, token, () => runFallback(rootId, token), fallbackDebounceMs);
   }
 
-  function scheduleFallbackRechecks(): void {
+  function scheduleFallbackRechecks(parentIds: readonly string[] = [...suppressedParents.keys()]): void {
     if (disposed) return;
-    for (const rootId of [...suppressedParents.keys()]) {
+    for (const rootId of new Set(parentIds)) {
+      if (!suppressedParents.has(rootId)) continue;
       if (finishTimers.has(rootId)) continue;
       scheduleFallbackCheck(rootId, true);
     }
+  }
+
+  function scheduleFallbackRechecksForChild(agent: HookAgent): void {
+    const walk = walkAncestors(agent);
+    if (walk.matchingSuppressed.length > 0) {
+      scheduleFallbackRechecks(walk.matchingSuppressed);
+      return;
+    }
+    if (walk.reachedUnknown && !walk.reachedTopLevel) scheduleFallbackRechecks();
   }
 
   function scheduleRetry(rootId: string, token: number, callback: () => Promise<void>): void {
@@ -263,10 +349,21 @@ export function createSmartNotifier(options: SmartNotifierOptions): SmartNotifie
 
   function scheduleFinish(rootId: string, turnId: string | null): void {
     const token = beginCycle(rootId);
+    scheduleFinishEvaluation(rootId, turnId, token, turnDebounceMs, 0);
+  }
+
+  function scheduleFinishEvaluation(
+    rootId: string,
+    turnId: string | null,
+    token: number,
+    delayMs: number,
+    deferralCount: number,
+  ): void {
+    cancelTimer(finishTimers, rootId);
     const handle = scheduler.setTimeout(() => {
       finishTimers.delete(rootId);
-      void evaluateFinish(rootId, turnId, token).catch(() => finishCycle(rootId, token));
-    }, turnDebounceMs);
+      void evaluateFinish(rootId, turnId, token, deferralCount).catch(() => finishCycle(rootId, token));
+    }, delayMs);
     finishTimers.set(rootId, handle);
   }
 
@@ -370,10 +467,52 @@ export function createSmartNotifier(options: SmartNotifierOptions): SmartNotifie
     return childrenByParent;
   }
 
+  function descendantWakeupRemainingMs(rootId: string, byId: Map<string, AgentSnapshot>): number | null {
+    pruneRecentChildTerminals();
+    const childrenByParent = buildChildrenByParent(byId);
+    const queue = [rootId];
+    const visited = new Set(queue);
+    let minimumAgeMs: number | null = null;
+
+    while (queue.length > 0) {
+      const currentId = queue.shift()!;
+      for (const child of childrenByParent.get(currentId) ?? []) {
+        if (visited.has(child.id)) continue;
+        visited.add(child.id);
+        queue.push(child.id);
+
+        const recentMs = recentChildTerminalAt.get(child.id);
+        if (recentMs !== undefined) {
+          const ageMs = Math.max(0, now() - recentMs);
+          if (ageMs < childWakeupGraceMs) {
+            minimumAgeMs = minimumAgeMs === null ? ageMs : Math.min(minimumAgeMs, ageMs);
+          }
+        }
+
+        if (child.status === "idle") {
+          const updatedAt = parseIso(child.updatedAt);
+          if (updatedAt !== null) {
+            const ageMs = Math.max(0, now() - updatedAt);
+            if (ageMs < childWakeupGraceMs) {
+              minimumAgeMs = minimumAgeMs === null ? ageMs : Math.min(minimumAgeMs, ageMs);
+            }
+          }
+        }
+      }
+    }
+
+    if (minimumAgeMs === null) return null;
+    return Math.max(1_000, Math.min(childWakeupGraceMs, childWakeupGraceMs - minimumAgeMs));
+  }
+
   function isAgentActive(agent: AgentSnapshot): boolean {
     return (
       !agent.archivedAt &&
-      (agent.status === "initializing" || agent.status === "running" || Boolean(agent.activeTurn))
+      (agent.status === "initializing" ||
+        agent.status === "running" ||
+        Boolean(agent.activeTurn) ||
+        (agent.backgroundWorkCount ?? 0) > 0 ||
+        (agent.pendingPermissionsCount ?? 0) > 0)
     );
   }
 
@@ -383,11 +522,20 @@ export function createSmartNotifier(options: SmartNotifierOptions): SmartNotifie
 
     const root = byId.get(rootId);
     if (!root) return { kind: "missing" };
-    if (root.archivedAt || root.background === true || root.status !== "idle" || Boolean(root.activeTurn)) {
+    if (
+      root.archivedAt ||
+      root.background === true ||
+      root.status !== "idle" ||
+      Boolean(root.activeTurn) ||
+      (root.backgroundWorkCount ?? 0) > 0 ||
+      (root.pendingPermissionsCount ?? 0) > 0
+    ) {
       return { kind: "ineligible" };
     }
     const activeIds = activeDescendantIds(rootId, byId);
     if (activeIds.length > 0) return { kind: "active", root, activeIds };
+    const remainingMs = descendantWakeupRemainingMs(rootId, byId);
+    if (remainingMs !== null) return { kind: "settling", root, remainingMs };
     return { kind: "clear", root };
   }
 
@@ -458,7 +606,12 @@ export function createSmartNotifier(options: SmartNotifierOptions): SmartNotifie
     scheduleRetry(agentId, token, () => deliverStuckNotification(agentId, turnId, input, token));
   }
 
-  async function evaluateFinish(rootId: string, turnId: string | null, token: number): Promise<void> {
+  async function evaluateFinish(
+    rootId: string,
+    turnId: string | null,
+    token: number,
+    deferralCount = 0,
+  ): Promise<void> {
     const isStillCurrent = () => isCurrent(rootId, token);
     if (!isStillCurrent()) return;
 
@@ -485,6 +638,13 @@ export function createSmartNotifier(options: SmartNotifierOptions): SmartNotifie
       });
       retryCounts.delete(rootId);
       scheduleFallbackCheck(rootId, false);
+      return;
+    }
+    if (inspection.kind === "settling" && deferralCount < MAX_WAKEUP_DEFERRALS) {
+      logger(
+        `event=finish.deferred agentId=${rootId} turnId=${turnId ?? "none"} reason=child-wakeup-grace delayMs=${inspection.remainingMs}`,
+      );
+      scheduleFinishEvaluation(rootId, turnId, token, inspection.remainingMs, deferralCount + 1);
       return;
     }
 
@@ -548,6 +708,11 @@ export function createSmartNotifier(options: SmartNotifierOptions): SmartNotifie
         `event=fallback.suppressed agentId=${rootId} reason=active-descendants ${activeDescendantLogFields(inspection.activeIds)}`,
       );
       finishCycle(rootId, token);
+      return;
+    }
+    if (inspection.kind === "settling") {
+      logger(`event=fallback.suppressed agentId=${rootId} reason=child-wakeup-grace`);
+      scheduleFallbackTimer(rootId, token, () => runFallback(rootId, token), inspection.remainingMs);
       return;
     }
 
@@ -628,6 +793,10 @@ export function createSmartNotifier(options: SmartNotifierOptions): SmartNotifie
     const turnId = agent.activeTurn.turnId;
     if (expectedTurnId !== null && turnId !== expectedTurnId) return;
     if (notifiedStuckTurns.get(agent.id) === turnId) return;
+    if ((agent.backgroundWorkCount ?? 0) > 0 || (agent.pendingPermissionsCount ?? 0) > 0) {
+      stuckObservations.delete(agent.id);
+      return;
+    }
 
     const referenceTime = parseIso(agent.updatedAt) ?? parseIso(agent.activeTurn.startedAt);
     const minimumIdleReached = referenceTime !== null && now() - referenceTime >= stuckWithRunningToolMs;
@@ -666,19 +835,24 @@ export function createSmartNotifier(options: SmartNotifierOptions): SmartNotifie
       return;
     }
 
-    const turnEntries = entries.filter((entry) => entry.turnId === turnId);
-    if (turnEntries.length === 0) return;
-
-    const lastEntry = turnEntries[turnEntries.length - 1];
-    if (lastEntry.item.type !== "assistant_message") {
+    if (entries.length === 0) {
       stuckObservations.delete(agent.id);
       return;
     }
-    const text = typeof lastEntry.item.text === "string" ? lastEntry.item.text.trim() : "";
+    const globalLastEntry = entries[entries.length - 1];
+    const text =
+      globalLastEntry.turnId === turnId &&
+      globalLastEntry.item.type === "assistant_message" &&
+      typeof globalLastEntry.item.text === "string"
+        ? globalLastEntry.item.text.trim()
+        : "";
     if (text.length === 0) {
       stuckObservations.delete(agent.id);
       return;
     }
+
+    const turnEntries = entries.filter((entry) => entry.turnId === turnId);
+    if (turnEntries.length === 0) return;
 
     const resolvedCallIds = new Set<string>();
     for (const entry of entries) {
@@ -697,7 +871,7 @@ export function createSmartNotifier(options: SmartNotifierOptions): SmartNotifie
     });
     const thresholdMs = hasUnresolvedRunningTool ? stuckWithRunningToolMs : stuckAfterAssistantMs;
     const reason = hasUnresolvedRunningTool ? "unresolved-running-tool" : "assistant-idle";
-    const lastEntryTime = parseIso(lastEntry.timestamp);
+    const lastEntryTime = parseIso(globalLastEntry.timestamp);
     if (lastEntryTime === null) {
       stuckObservations.delete(agent.id);
       return;
@@ -707,7 +881,7 @@ export function createSmartNotifier(options: SmartNotifierOptions): SmartNotifie
     const currentObservation: StuckObservation = {
       turnId,
       textLength: Array.from(text).length,
-      lastTimestamp: lastEntry.timestamp!,
+      lastTimestamp: globalLastEntry.timestamp!,
     };
     const previousObservation = stuckObservations.get(agent.id);
     const unchanged =
@@ -848,6 +1022,8 @@ export function createSmartNotifier(options: SmartNotifierOptions): SmartNotifie
 
   return {
     onTurnBefore({ agent, turnId }) {
+      rememberHookAgent(agent);
+      recentChildTerminalAt.delete(agent.id);
       invalidateAgentDuringSweep(agent.id);
       inFlightStuckSends.delete(agent.id);
       resetRootState(agent.id);
@@ -858,6 +1034,8 @@ export function createSmartNotifier(options: SmartNotifierOptions): SmartNotifie
       logger(`event=turn.before agentId=${agent.id}`);
     },
     onTurnAfter({ agent, turnId, outcome }) {
+      rememberHookAgent(agent);
+      recordChildTerminal(agent);
       invalidateAgentDuringSweep(agent.id);
       const inFlightStuck = turnId === null ? undefined : inFlightStuckSends.get(agent.id);
       const sameTurnInFlight = inFlightStuck?.turnId === turnId;
@@ -871,7 +1049,7 @@ export function createSmartNotifier(options: SmartNotifierOptions): SmartNotifie
         stuckObservations.delete(agent.id);
         removeRunningAgent(agent.id);
         logger(`event=turn.after agentId=${agent.id} turnId=${turnId ?? "none"} outcome=${outcome.kind}`);
-        if (agent.parentAgentId !== null) scheduleFallbackRechecks();
+        if (agent.parentAgentId !== null) scheduleFallbackRechecksForChild(agent);
         return;
       }
 
@@ -890,29 +1068,36 @@ export function createSmartNotifier(options: SmartNotifierOptions): SmartNotifie
 
       if (agent.background && agent.parentAgentId === null) return;
       if (agent.parentAgentId !== null) {
-        scheduleFallbackRechecks();
+        scheduleFallbackRechecksForChild(agent);
         return;
       }
       if (wasNotifiedStuck || outcome.kind !== "completed") return;
       scheduleFinish(agent.id, turnId);
     },
     onCloseAfter({ agent }) {
+      rememberHookAgent(agent);
+      recordChildTerminal(agent);
+      if (agent.parentAgentId !== null) scheduleFallbackRechecksForChild(agent);
       invalidateAgentDuringSweep(agent.id);
       inFlightStuckSends.delete(agent.id);
       resetRootState(agent.id);
       clearStuckAgentState(agent.id);
       logger(`event=close.after agentId=${agent.id}`);
-      if (agent.parentAgentId !== null) scheduleFallbackRechecks();
+      forgetHookAgent(agent);
     },
     onArchiveAfter({ agent }) {
+      rememberHookAgent(agent);
+      recordChildTerminal(agent);
+      if (agent.parentAgentId !== null) scheduleFallbackRechecksForChild(agent);
       invalidateAgentDuringSweep(agent.id);
       inFlightStuckSends.delete(agent.id);
       resetRootState(agent.id);
       clearStuckAgentState(agent.id);
       logger(`event=archive.after agentId=${agent.id}`);
-      if (agent.parentAgentId !== null) scheduleFallbackRechecks();
+      forgetHookAgent(agent);
     },
     getTrackedStateSize() {
+      pruneRecentChildTerminals();
       return {
         activeTokens: activeTokens.size,
         finishTimers: finishTimers.size,
@@ -925,6 +1110,9 @@ export function createSmartNotifier(options: SmartNotifierOptions): SmartNotifie
         stuckObservations: stuckObservations.size,
         inFlightStuckSends: inFlightStuckSends.size,
         invalidatedDuringSweep: invalidatedDuringSweep.size,
+        knownParents: knownParents.size,
+        knownTopLevelAgents: knownTopLevelAgents.size,
+        recentChildTerminalAt: recentChildTerminalAt.size,
         stuckSweepActive: stuckSweepTimer !== null || sweepInFlight,
       };
     },
@@ -948,6 +1136,9 @@ export function createSmartNotifier(options: SmartNotifierOptions): SmartNotifie
       stuckObservations.clear();
       inFlightStuckSends.clear();
       invalidatedDuringSweep.clear();
+      knownParents.clear();
+      knownTopLevelAgents.clear();
+      recentChildTerminalAt.clear();
     },
   };
 }

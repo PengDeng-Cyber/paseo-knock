@@ -117,6 +117,7 @@ test("health report summarizes decisions, errors, and delivery split", () => {
       pluginLog("event=finish.suppressed agentId=aaaaaaaa turnId=turn-1 reason=tool-only"),
       pluginLog("event=finish.suppressed agentId=aaaaaaaa turnId=turn-1 reason=superseded"),
       pluginLog("event=finish.suppressed agentId=aaaaaaaa turnId=turn-1 reason=already-notified-stuck"),
+      pluginLog("event=finish.deferred agentId=aaaaaaaa turnId=turn-1 reason=child-wakeup-grace delayMs=8000"),
       pluginLog("event=reader.error op=listActiveAgents errorName=Error"),
       pluginLog("event=finish.error agentId=aaaaaaaa turnId=turn-1 reason=list-failed"),
       pluginLog("event=fallback.error agentId=aaaaaaaa reason=list-failed"),
@@ -168,6 +169,7 @@ test("health report summarizes decisions, errors, and delivery split", () => {
   assert.deepEqual(report.delivery, { available: true, osPush: 2, inAppOnly: 2 });
   assert.equal(report.decisions.length, 8);
   assert.equal(report.decisions.at(-1)?.event, "retry.exhausted");
+  assert.ok(report.decisions.some((decision) => decision.event === "finish.deferred"));
 });
 
 test("renderer stays compact and names the exact unhealthy reason", () => {
