@@ -17,8 +17,17 @@ export const AGENT_LIST_PAGE_SIZE = 200;
 const MAX_NOTIFICATION_KEY_LENGTH = 128;
 
 export type AgentStatus = "initializing" | "running" | "idle" | "error" | "closed";
-export type NotificationSendResult = PluginNotificationSendResult;
+export type NotificationSendResult =
+  | PluginNotificationSendResult
+  | { readonly status: "suppressed"; readonly reason?: string };
 export type ToolCallStatus = "running" | "completed" | "failed" | "canceled";
+export type IneligibleReason =
+  | "archived"
+  | "background"
+  | "active-turn"
+  | "background-work"
+  | "pending-permissions"
+  | `status-${Exclude<AgentStatus, "idle">}`;
 
 export interface AgentSnapshot {
   readonly id: string;
@@ -49,6 +58,7 @@ export interface TimelineEntry {
     readonly text?: string;
     readonly status?: string;
     readonly callId?: string;
+    readonly name?: string;
   };
 }
 
@@ -155,7 +165,7 @@ interface AncestorWalk {
 type SnapshotResult =
   | { readonly kind: "error" }
   | { readonly kind: "missing" }
-  | { readonly kind: "ineligible" }
+  | { readonly kind: "ineligible"; readonly reason: IneligibleReason }
   | { readonly kind: "active"; readonly root: AgentSnapshot; readonly activeIds: readonly string[] }
   | { readonly kind: "settling"; readonly root: AgentSnapshot; readonly remainingMs: number }
   | { readonly kind: "clear"; readonly root: AgentSnapshot };
@@ -522,15 +532,17 @@ export function createSmartNotifier(options: SmartNotifierOptions): SmartNotifie
 
     const root = byId.get(rootId);
     if (!root) return { kind: "missing" };
-    if (
-      root.archivedAt ||
-      root.background === true ||
-      root.status !== "idle" ||
-      Boolean(root.activeTurn) ||
-      (root.backgroundWorkCount ?? 0) > 0 ||
-      (root.pendingPermissionsCount ?? 0) > 0
-    ) {
-      return { kind: "ineligible" };
+    if (root.archivedAt) return { kind: "ineligible", reason: "archived" };
+    if (root.background === true) return { kind: "ineligible", reason: "background" };
+    if (root.activeTurn) return { kind: "ineligible", reason: "active-turn" };
+    if ((root.backgroundWorkCount ?? 0) > 0) {
+      return { kind: "ineligible", reason: "background-work" };
+    }
+    if ((root.pendingPermissionsCount ?? 0) > 0) {
+      return { kind: "ineligible", reason: "pending-permissions" };
+    }
+    if (root.status !== "idle") {
+      return { kind: "ineligible", reason: `status-${root.status}` };
     }
     const activeIds = activeDescendantIds(rootId, byId);
     if (activeIds.length > 0) return { kind: "active", root, activeIds };
@@ -554,8 +566,15 @@ export function createSmartNotifier(options: SmartNotifierOptions): SmartNotifie
     }
     if (!isCurrent(rootId, token)) return;
 
-    if (result?.status === "sent" || result?.status === "deduplicated") {
-      logNotificationResult(rootId, turnId, input, result.status);
+    const outcome = cleanSendResult(result);
+    if (outcome) {
+      logNotificationResult(
+        rootId,
+        turnId,
+        input,
+        outcome.status,
+        outcome.status === "suppressed" ? outcome.reason : undefined,
+      );
       clearRootState(rootId, token);
       return;
     }
@@ -584,11 +603,18 @@ export function createSmartNotifier(options: SmartNotifierOptions): SmartNotifie
     inFlightStuckSends.delete(agentId);
     if (disposed || !isCurrent(agentId, token)) return;
 
-    if (result?.status === "sent" || result?.status === "deduplicated") {
+    const outcome = cleanSendResult(result);
+    if (outcome) {
       if (!inFlight.turnEnded) {
         notifiedStuckTurns.set(agentId, turnId);
       }
-      logNotificationResult(agentId, turnId, input, result.status);
+      logNotificationResult(
+        agentId,
+        turnId,
+        input,
+        outcome.status,
+        outcome.status === "suppressed" ? outcome.reason : undefined,
+      );
       clearRootState(agentId, token);
       return;
     }
@@ -622,8 +648,15 @@ export function createSmartNotifier(options: SmartNotifierOptions): SmartNotifie
       finishCycle(rootId, token);
       return;
     }
-    if (inspection.kind === "missing" || inspection.kind === "ineligible") {
-      logger(`event=finish.skipped agentId=${rootId} turnId=${turnId ?? "none"} reason=${inspection.kind}`);
+    if (inspection.kind === "missing") {
+      logger(`event=finish.skipped agentId=${rootId} turnId=${turnId ?? "none"} reason=missing`);
+      finishCycle(rootId, token);
+      return;
+    }
+    if (inspection.kind === "ineligible") {
+      logger(
+        `event=finish.skipped agentId=${rootId} turnId=${turnId ?? "none"} reason=ineligible:${inspection.reason}`,
+      );
       finishCycle(rootId, token);
       return;
     }
@@ -698,8 +731,13 @@ export function createSmartNotifier(options: SmartNotifierOptions): SmartNotifie
       scheduleRetry(rootId, token, () => runFallback(rootId, token));
       return;
     }
-    if (inspection.kind === "missing" || inspection.kind === "ineligible") {
-      logger(`event=fallback.skipped agentId=${rootId} reason=${inspection.kind}`);
+    if (inspection.kind === "missing") {
+      logger(`event=fallback.skipped agentId=${rootId} reason=missing`);
+      clearRootState(rootId, token);
+      return;
+    }
+    if (inspection.kind === "ineligible") {
+      logger(`event=fallback.skipped agentId=${rootId} reason=ineligible:${inspection.reason}`);
       clearRootState(rootId, token);
       return;
     }
@@ -864,11 +902,20 @@ export function createSmartNotifier(options: SmartNotifierOptions): SmartNotifie
         resolvedCallIds.add(entry.item.callId);
       }
     }
-    const hasUnresolvedRunningTool = turnEntries.some((entry) => {
+    const isUnresolvedRunningTool = (entry: TimelineEntry): boolean => {
       if (entry.item.type !== "tool_call" || entry.item.status !== "running") return false;
       const callId = entry.item.callId;
       return !callId || !resolvedCallIds.has(callId);
-    });
+    };
+    if (
+      turnEntries.some(
+        (entry) => isUnresolvedRunningTool(entry) && isIntentionalWaitTool(entry.item.name),
+      )
+    ) {
+      stuckObservations.delete(agent.id);
+      return;
+    }
+    const hasUnresolvedRunningTool = turnEntries.some(isUnresolvedRunningTool);
     const thresholdMs = hasUnresolvedRunningTool ? stuckWithRunningToolMs : stuckAfterAssistantMs;
     const reason = hasUnresolvedRunningTool ? "unresolved-running-tool" : "assistant-idle";
     const lastEntryTime = parseIso(globalLastEntry.timestamp);
@@ -969,9 +1016,12 @@ export function createSmartNotifier(options: SmartNotifierOptions): SmartNotifie
     turnId: string | null,
     input: NotificationInput,
     status: string,
+    suppressedReasonValue?: string,
   ): void {
+    const reasonField =
+      status === "suppressed" ? sanitizeErrorValue(suppressedReasonValue) : null;
     logger(
-      `event=notification.send agentId=${agentId} turnId=${turnId ?? "none"} kind=${notificationKind(input)} status=${status}`,
+      `event=notification.send agentId=${agentId} turnId=${turnId ?? "none"} kind=${notificationKind(input)} status=${status}${reasonField ? ` reason=${reasonField}` : ""}`,
     );
   }
 
@@ -1147,6 +1197,27 @@ interface TimelineAnalysis {
   readonly superseded: boolean;
   readonly text: string;
   readonly hasToolCall: boolean;
+}
+
+type CleanSendResult = Exclude<NotificationSendResult, { readonly status: "rate_limited" }>;
+
+function cleanSendResult(result: NotificationSendResult | null): CleanSendResult | null {
+  if (result === null) return null;
+  if (result.status === "sent" || result.status === "deduplicated" || result.status === "suppressed") {
+    return result;
+  }
+  return null;
+}
+
+const INTENTIONAL_WAIT_TOOL_NAMES = new Set(["schedule"]);
+
+export function isIntentionalWaitTool(name: string | undefined): boolean {
+  if (!name) return false;
+  const normalized = name.trim().toLowerCase();
+  if (!normalized) return false;
+  if (INTENTIONAL_WAIT_TOOL_NAMES.has(normalized)) return true;
+  const baseName = normalized.split(/[:./]/).pop()?.trim() ?? "";
+  return INTENTIONAL_WAIT_TOOL_NAMES.has(baseName);
 }
 
 function analyzeTimeline(entries: readonly TimelineEntry[], turnId: string | null): TimelineAnalysis {

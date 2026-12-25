@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -30,12 +30,19 @@ export interface HealthCounts {
   readonly finishSent: number;
   readonly stuckSent: number;
   readonly subagentsDoneSent: number;
+  readonly notificationSuppressed: {
+    readonly finish: number;
+    readonly stuck: number;
+    readonly subagentsDone: number;
+  };
   readonly suppressed: {
-    readonly activeDescendants: number;
+    readonly finishActiveDescendants: number;
+    readonly fallbackActiveDescendants: number;
     readonly toolOnly: number;
     readonly superseded: number;
     readonly alreadyNotifiedStuck: number;
   };
+  readonly ineligible: Readonly<Record<string, number>>;
   readonly readerErrors: number;
   readonly finishErrors: number;
   readonly fallbackErrors: number;
@@ -134,6 +141,79 @@ export function parseDaemonPushCount(content: string, sinceMs: number, untilMs: 
   return count;
 }
 
+export function parseDaemonPluginLogs(content: string): KnockLogEntry[] {
+  const entries: KnockLogEntry[] = [];
+  for (const line of content.split(/\r?\n/)) {
+    if (!line.includes("knock") || !line.includes("Plugin output")) continue;
+    let row: unknown;
+    try {
+      row = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!isRecord(row)) continue;
+    if (row.pluginId !== "knock" || row.msg !== "Plugin output") continue;
+    if (typeof row.message !== "string") continue;
+    const fields = parseLogFields(row.message);
+    if (!fields.event) continue;
+    entries.push({
+      sequence: typeof row.sequence === "number" ? row.sequence : null,
+      timestamp: typeof row.timestamp === "string" ? row.timestamp : null,
+      event: fields.event,
+      agentId: fields.agentId ?? null,
+      turnId: fields.turnId ?? null,
+      reason: fields.reason ?? null,
+      status: fields.status ?? null,
+      kind: fields.kind ?? null,
+    });
+  }
+  return entries;
+}
+
+export function mergeLogEntries(...sources: readonly (readonly KnockLogEntry[])[]): KnockLogEntry[] {
+  const merged: KnockLogEntry[] = [];
+  const seen = new Set<string>();
+  for (const entries of sources) {
+    for (const entry of entries) {
+      const key = logEntryKey(entry);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push(entry);
+    }
+  }
+  return merged.sort((left, right) => timestampMs(left.timestamp) - timestampMs(right.timestamp));
+}
+
+export function listDaemonLogPaths(directory: string): string[] {
+  let names: string[];
+  try {
+    names = readdirSync(directory);
+  } catch {
+    return [];
+  }
+  const rotated = names
+    .filter((name) => name !== "daemon.log" && name.endsWith(".log") && name.includes("daemon"))
+    .sort((left, right) => left.localeCompare(right));
+  const paths = rotated.map((name) => join(directory, name));
+  if (names.includes("daemon.log")) paths.push(join(directory, "daemon.log"));
+  return paths;
+}
+
+export function readDaemonLogs(directory = join(homedir(), ".paseo")): string | null {
+  const paths = listDaemonLogPaths(directory);
+  if (paths.length === 0) return null;
+  const chunks: string[] = [];
+  for (const path of paths) {
+    try {
+      const content = readFileSync(path, "utf8");
+      if (content.length > 0) chunks.push(content.endsWith("\n") ? content : `${content}\n`);
+    } catch {
+      continue;
+    }
+  }
+  return chunks.length === 0 ? null : chunks.join("");
+}
+
 export function buildHealthReport(input: HealthReportInput): HealthReport {
   const sinceMs = input.nowMs - input.windowHours * 60 * 60 * 1_000;
   const logs = input.logs.filter((entry) => isWithinWindow(entry.timestamp, sinceMs, input.nowMs));
@@ -176,7 +256,9 @@ export function renderHealthReport(report: HealthReport): string[] {
     `Status: ${status}`,
     `Window: last ${formatHours(report.windowHours)}`,
     `Window summary: finish sent=${report.counts.finishSent} stuck sent=${report.counts.stuckSent} subagents-done sent=${report.counts.subagentsDoneSent}`,
-    `Suppressed breakdown: active-descendants=${report.counts.suppressed.activeDescendants} tool-only=${report.counts.suppressed.toolOnly} superseded=${report.counts.suppressed.superseded} already-notified-stuck=${report.counts.suppressed.alreadyNotifiedStuck}`,
+    `Host-suppressed sends: finish=${report.counts.notificationSuppressed.finish} stuck=${report.counts.notificationSuppressed.stuck} subagents-done=${report.counts.notificationSuppressed.subagentsDone}`,
+    `Suppressed breakdown: finish-active-descendants=${report.counts.suppressed.finishActiveDescendants} fallback-active-descendants=${report.counts.suppressed.fallbackActiveDescendants} tool-only=${report.counts.suppressed.toolOnly} superseded=${report.counts.suppressed.superseded} already-notified-stuck=${report.counts.suppressed.alreadyNotifiedStuck}`,
+    `Ineligible skips: ${formatIneligibleCounts(report.counts.ineligible)}`,
     `Errors: reader=${report.counts.readerErrors} finish=${report.counts.finishErrors} fallback=${report.counts.fallbackErrors}`,
     `Retries exhausted: ${report.counts.retryExhausted}`,
     `Delivery breakdown: ${delivery}`,
@@ -197,7 +279,11 @@ function countHealthEvents(logs: readonly KnockLogEntry[]): HealthCounts {
   let finishSent = 0;
   let stuckSent = 0;
   let subagentsDoneSent = 0;
-  let activeDescendants = 0;
+  let finishSuppressed = 0;
+  let stuckSuppressed = 0;
+  let subagentsDoneSuppressed = 0;
+  let finishActiveDescendants = 0;
+  let fallbackActiveDescendants = 0;
   let toolOnly = 0;
   let superseded = 0;
   let alreadyNotifiedStuck = 0;
@@ -205,28 +291,65 @@ function countHealthEvents(logs: readonly KnockLogEntry[]): HealthCounts {
   let finishErrors = 0;
   let fallbackErrors = 0;
   let retryExhausted = 0;
+  const ineligible: Record<string, number> = {};
 
   for (const entry of logs) {
-    if (entry.event === "notification.send" && entry.status === "sent") {
-      if (entry.kind === "finish") finishSent += 1;
-      if (entry.kind === "stuck") stuckSent += 1;
-      if (entry.kind === "subagents-done") subagentsDoneSent += 1;
+    if (entry.event === "notification.send") {
+      if (entry.status === "sent") {
+        if (entry.kind === "finish") finishSent += 1;
+        if (entry.kind === "stuck") stuckSent += 1;
+        if (entry.kind === "subagents-done") subagentsDoneSent += 1;
+      }
+      if (entry.status === "suppressed") {
+        if (entry.kind === "finish") finishSuppressed += 1;
+        if (entry.kind === "stuck") stuckSuppressed += 1;
+        if (entry.kind === "subagents-done") subagentsDoneSuppressed += 1;
+      }
     }
-    if (entry.reason === "active-descendants") activeDescendants += 1;
-    if (entry.reason === "tool-only") toolOnly += 1;
-    if (entry.reason === "superseded") superseded += 1;
-    if (entry.reason === "already-notified-stuck") alreadyNotifiedStuck += 1;
+    if (entry.reason === "active-descendants") {
+      if (entry.event === "finish.suppressed") finishActiveDescendants += 1;
+      if (entry.event === "fallback.suppressed") fallbackActiveDescendants += 1;
+    }
+    if (entry.event === "finish.suppressed" && entry.reason === "tool-only") toolOnly += 1;
+    if (entry.event === "finish.suppressed" && entry.reason === "superseded") superseded += 1;
+    if (entry.event === "finish.suppressed" && entry.reason === "already-notified-stuck") {
+      alreadyNotifiedStuck += 1;
+    }
+    if ((entry.event === "finish.skipped" || entry.event === "fallback.skipped") && entry.reason) {
+      const prefix = "ineligible:";
+      if (entry.reason === "ineligible") {
+        ineligible.unspecified = (ineligible.unspecified ?? 0) + 1;
+      } else if (entry.reason.startsWith(prefix)) {
+        const subreason = entry.reason.slice(prefix.length) || "unspecified";
+        ineligible[subreason] = (ineligible[subreason] ?? 0) + 1;
+      }
+    }
     if (entry.event === "reader.error") readerErrors += 1;
     if (entry.event === "finish.error") finishErrors += 1;
     if (entry.event === "fallback.error") fallbackErrors += 1;
     if (entry.event === "retry.exhausted") retryExhausted += 1;
   }
 
+  const sortedIneligible: Record<string, number> = {};
+  for (const key of Object.keys(ineligible).sort()) sortedIneligible[key] = ineligible[key];
+
   return {
     finishSent,
     stuckSent,
     subagentsDoneSent,
-    suppressed: { activeDescendants, toolOnly, superseded, alreadyNotifiedStuck },
+    notificationSuppressed: {
+      finish: finishSuppressed,
+      stuck: stuckSuppressed,
+      subagentsDone: subagentsDoneSuppressed,
+    },
+    suppressed: {
+      finishActiveDescendants,
+      fallbackActiveDescendants,
+      toolOnly,
+      superseded,
+      alreadyNotifiedStuck,
+    },
+    ineligible: sortedIneligible,
     readerErrors,
     finishErrors,
     fallbackErrors,
@@ -270,10 +393,28 @@ function isWithinWindow(timestamp: string | null, sinceMs: number, untilMs: numb
 }
 
 function decisionDetail(entry: KnockLogEntry): string {
-  if (entry.reason) return ` reason=${entry.reason}`;
-  if (entry.status) return ` status=${entry.status}`;
-  if (entry.kind) return ` kind=${entry.kind}`;
-  return "";
+  const parts: string[] = [];
+  if (entry.status) parts.push(`status=${entry.status}`);
+  if (entry.reason) parts.push(`reason=${entry.reason}`);
+  if (parts.length === 0 && entry.kind) parts.push(`kind=${entry.kind}`);
+  return parts.length > 0 ? ` ${parts.join(" ")}` : "";
+}
+
+function formatIneligibleCounts(counts: Readonly<Record<string, number>>): string {
+  const parts = Object.entries(counts).map(([reason, count]) => `${reason}=${count}`);
+  return parts.length > 0 ? parts.join(" ") : "none";
+}
+
+function logEntryKey(entry: KnockLogEntry): string {
+  return [entry.timestamp, entry.event, entry.agentId, entry.turnId, entry.reason, entry.status, entry.kind]
+    .map((part) => part ?? "")
+    .join("\u0000");
+}
+
+function timestampMs(timestamp: string | null): number {
+  if (timestamp === null) return 0;
+  const value = Date.parse(timestamp);
+  return Number.isFinite(value) ? value : 0;
 }
 
 function shortId(value: string | null): string {
@@ -345,16 +486,6 @@ function runCommand(binary: string, args: readonly string[]): CommandResult {
   return { ok: true, stdout: result.stdout };
 }
 
-function readDaemonLog(): string | null {
-  const path = join(homedir(), ".paseo", "daemon.log");
-  if (!existsSync(path)) return null;
-  try {
-    return readFileSync(path, "utf8");
-  } catch {
-    return null;
-  }
-}
-
 function printUnhealthy(reason: string): void {
   console.log(`Status: UNHEALTHY - ${sanitizeOneLine(reason, 240)}`);
 }
@@ -389,23 +520,30 @@ async function main(): Promise<number> {
   }
 
   const logsResult = runCommand(binary, ["plugin", "logs", "knock", "--json"]);
-  if (!logsResult.ok) {
-    printUnhealthy("paseo plugin logs failed");
+  let cliLogs: KnockLogEntry[] | null = null;
+  if (logsResult.ok) {
+    try {
+      cliLogs = parsePluginLogsOutput(logsResult.stdout);
+    } catch {
+      cliLogs = null;
+    }
+  }
+
+  const daemonLog = readDaemonLogs();
+  if (daemonLog === null && cliLogs === null) {
+    printUnhealthy(logsResult.ok ? "plugin log output is invalid" : "paseo plugin logs failed");
     return 1;
   }
 
-  let logs: KnockLogEntry[];
-  try {
-    logs = parsePluginLogsOutput(logsResult.stdout);
-  } catch {
-    printUnhealthy("plugin log output is invalid");
-    return 1;
-  }
+  const logs = mergeLogEntries(
+    daemonLog === null ? [] : parseDaemonPluginLogs(daemonLog),
+    cliLogs ?? [],
+  );
 
   const report = buildHealthReport({
     status,
     logs,
-    daemonLog: readDaemonLog(),
+    daemonLog,
     nowMs: Date.now(),
     windowHours: options.hours,
   });

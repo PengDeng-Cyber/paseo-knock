@@ -5,6 +5,18 @@ import {
   type OrchestrationReader,
 } from "./server/notifier";
 
+interface BackgroundWorkLike {
+  readonly count?: number;
+  readonly runningCount?: number;
+}
+
+export function resolveBackgroundWorkCount(backgroundWork: BackgroundWorkLike | null | undefined): number {
+  if (!backgroundWork) return 0;
+  return typeof backgroundWork.runningCount === "number"
+    ? backgroundWork.runningCount
+    : (backgroundWork.count ?? 0);
+}
+
 export default function contribute(server: PluginServerContext) {
   let hookContext: PluginHookContext | null = null;
   const reader: OrchestrationReader = {
@@ -29,7 +41,7 @@ export default function contribute(server: PluginServerContext) {
           status: agent.status,
           updatedAt: agent.updatedAt ?? null,
           activeTurn: agent.activeTurn ?? null,
-          backgroundWorkCount: agent.backgroundWork?.count ?? 0,
+          backgroundWorkCount: resolveBackgroundWorkCount(agent.backgroundWork),
           pendingPermissionsCount: Array.isArray(agent.pendingPermissions) ? agent.pendingPermissions.length : 0,
         })),
         nextCursor: result.pageInfo.nextCursor,
@@ -50,7 +62,7 @@ export default function contribute(server: PluginServerContext) {
           type: entry.item.type,
           ...("text" in entry.item && typeof entry.item.text === "string" ? { text: entry.item.text } : {}),
           ...(entry.item.type === "tool_call"
-            ? { status: entry.item.status, callId: entry.item.callId }
+            ? { status: entry.item.status, callId: entry.item.callId, name: entry.item.name }
             : {}),
         },
       }));
